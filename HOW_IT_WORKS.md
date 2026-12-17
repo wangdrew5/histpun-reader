@@ -709,18 +709,32 @@ again with `claude auth login`). Two extra checks:
 | Birthplace | Nativity (not Birthplace of Father/Mother) |
 | Race | Race (not Complexion) |
 | Imprisonment Day / Month / Year | Date Received only (day as digits, month as its full name, year as four digits) -- never Date of Conviction or an Expiration date |
-| Sex | **not printed**: judged from the card (given name, any "Female"/women's note); `review` when unclear |
+| Conviction Day / Month / Year | Date of Conviction only, written the same way |
 | Parish | Parish |
 | Home Address | Home Address (not Address of Relative or Friend) |
 | Crime | Crime, without "(2nd)"-style counters |
-| Sentence | Term |
-| Discharge Year | the year of the discharge note (e.g. "Discharged October 18 1933"); blank if there's none. Never an Expiration date. A pardon, parole, death, escape or transfer is given with `review` and a note |
+| Sentence | Term; a minimum/maximum term is written as a range ("12 MONTHS MINIMUM 18 MONTHS MAXIMUM" -> "12-18 months", "15 MONTHS MINIMUM 3 YEARS MAXIMUM" -> "15 months-3 years") |
+| Discharge Year | the year of the discharge note (e.g. "Discharged October 18 1933"); blank if there's none. Never an Expiration date. A parole, pardon, reprieve or commutation counts (the first time he left); only a hard-to-read year, or a death, escape or transfer, is `review` |
 | Occupation | often unlabeled, typed at the foot of the Description and Marks box |
 
-Then Status (`ok` / `review` / `incomplete`), Notes, and **Image** (the scan's
-file name, e.g. `21399.jpg`, as in the other workbooks). A "Cards" sheet
-lists every scan and why it is or isn't included (not read yet, error,
-skipped). Event Place isn't a column.
+Then **Picture** (the scan's file name, e.g. `21399.jpg`) and **Notes**. A
+cell is yellow, with a short note (first clause, at most 80 characters), only
+when Claude was unsure of it; a Birth Year that couldn't be worked out (e.g.
+age "19 1/2") is yellow too. Fields not read yet are grey with no note. A
+"Cards" sheet lists every scan and why it is or isn't included (not read yet,
+error, skipped). Event Place and Sex aren't columns.
+
+When a card field is added or dropped, cards already read pick it up on their
+own: the new field is read on the next `--read-missing` run (only that field,
+one call per card; scans skipped as backs stay skipped), and a dropped
+field's saved reading is kept under `retired_fields` in `card_cache.json`.
+
+Text typed in capitals is written with normal capitals ("WEST CARROLL" ->
+"West Carroll", "ASSAULT WITH INTENT TO RAPE" -> "Assault with Intent to
+Rape"; initials like "U.S." and Roman numerals stay). Both tidy-ups happen
+when the workbook is built (`card_workbook.card_value`): `card_cache.json`
+keeps the text exactly as typed, so a rebuild applies them to cards already
+read, with no new Claude calls.
 
 ```
 ./run_cards.sh                              # build from saved readings (no Claude)

@@ -18,7 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 
 import read_cards  # noqa: E402
 import web_app  # noqa: E402
-from card_workbook import CARD_COLUMNS, CARD_HEADINGS, estimate_birth_year  # noqa: E402
+from card_workbook import CARD_COLUMNS, CARD_HEADINGS, card_value, estimate_birth_year  # noqa: E402
 from common import list_images  # noqa: E402
 from field_tracker import (CARD, CARD_FIELDS, FIELDS, NOT_ON_PAGE, PENDING, SKIPPED, TrackerError,  # noqa: E402
                            check_fields, get_record, load_tracker, save_tracker, store_fields)
@@ -27,11 +27,13 @@ from prompts import CARD_FIELD_SPECS, build_card_prompt, build_card_schema, buil
 
 # The sample card (Register Number 21399), as the user's columns expect it.
 SAMPLE = {"name": "James Lee Davis", "age": "19", "birthplace": "Texas", "race": "Negro", "received_day": "18",
-          "received_month": "October", "received_year": "1931", "sex": "Male", "parish": "Sabine",
+          "received_month": "October", "received_year": "1931", "conviction_day": "3",
+          "conviction_month": "October", "conviction_year": "1931", "parish": "Sabine",
           "home_address": "St. Augustine, Tex.", "crime": "Burglary of Dwelling", "sentence": "2 YEARS",
           "discharge_year": "1933", "occupation": "Farmer"}
 EXPECTED_HEADINGS = ["Name", "Age", "Birth Year (Estimated)", "Birthplace", "Race", "Imprisonment Day",
-                     "Imprisonment Month", "Imprisonment Year", "Sex", "Parish", "Home Address", "Crime", "Sentence",
+                     "Imprisonment Month", "Imprisonment Year", "Conviction Day", "Conviction Month",
+                     "Conviction Year", "Parish", "Home Address", "Crime", "Sentence",
                      "Discharge Year", "Occupation"]
 
 
@@ -133,11 +135,13 @@ class CardLayoutTest(Fixture):
     def test_birth_year_is_only_estimated_from_plain_numbers(self):
         self.assertEqual(estimate_birth_year("19", "1931"), ("1912", None))
         self.assertEqual(estimate_birth_year(" 40 ", "1899")[0], "1859")
-        for age, year in [("19 1/2", "1931"), ("19", "31"), ("", "1931"), ("19", ""), ("about 20", "1931")]:
+        for age, year in [("19 1/2", "1931"), ("19", "31"), ("about 20", "1931")]:
             with self.subTest(age=age, year=year):
                 estimate, why = estimate_birth_year(age, year)
                 self.assertIsNone(estimate)
                 self.assertTrue(why)
+        for age, year in [("", "1931"), ("19", "")]:  # nothing to work from: blank, not a warning
+            self.assertEqual(estimate_birth_year(age, year), (None, ""))
 
 
 class ReadCardsTest(Fixture):
@@ -146,10 +150,10 @@ class ReadCardsTest(Fixture):
         text = self.run_cli()
         self.assertIn("1 card(s) included", text)
         _, rows = self.records()
-        self.assertEqual(list(rows[0]), [*EXPECTED_HEADINGS, "Status", "Notes", "Image"])
+        self.assertEqual(list(rows[0]), [*EXPECTED_HEADINGS, "Picture", "Notes"])
         self.assertEqual(list(rows[1]), ["James Lee Davis", "19", "1912", "Texas", "Negro", "18", "October", "1931",
-                                         "Male", "Sabine", "St. Augustine, Tex.", "Burglary of Dwelling", "2 YEARS",
-                                         "1933", "Farmer", "ok", None, "21399.jpg"])
+                                         "3", "October", "1931", "Sabine", "St. Augustine, Tex.",
+                                         "Burglary of Dwelling", "2 years", "1933", "Farmer", "21399.jpg", None])
 
     def test_read_missing_reads_each_card_once_with_only_missing_fields(self):
         a, b = self.img("1.jpg"), self.img("2.jpg")
@@ -166,7 +170,7 @@ class ReadCardsTest(Fixture):
         self.assertEqual(asked[1], ("2.jpg", [f for f in CARD_FIELDS if f not in ("name", "age")]))
         self.run_cli("--read-missing")  # everything saved: no calls (boom would fail)
         _, rows = self.records()
-        self.assertEqual([r[-1] for r in rows[1:]], ["1.jpg", "2.jpg"])
+        self.assertEqual([r[-2] for r in rows[1:]], ["1.jpg", "2.jpg"])
 
     def test_more_than_one_row_is_rejected_and_nothing_is_saved(self):
         self.img("1.jpg")
@@ -198,7 +202,7 @@ class ReadCardsTest(Fixture):
         self.assertEqual({v["status"] for v in rec["fields"].values()}, {SKIPPED})
         self.run_cli("--read-missing")  # nothing left to read: boom would fail on any call
         wb, rows = self.records()
-        self.assertEqual([r[-1] for r in rows[1:]], ["1.jpg"])  # Image column, and only the front
+        self.assertEqual([r[-2] for r in rows[1:]], ["1.jpg"])  # Picture column, and only the front
         states = dict(wb["Cards"].iter_rows(min_row=2, values_only=True))
         self.assertEqual(states["1.jpg"], "included")
         self.assertTrue(states["2.jpg"].startswith("skipped: not a card front"))
@@ -255,10 +259,27 @@ class ReadCardsTest(Fixture):
         self.assertEqual(rows[1][2], "1912")
         self.assertEqual(ws.cell(2, 2).fill.fgColor.rgb, "00FFFF00")  # Age uncertain
         self.assertEqual(ws.cell(2, 3).fill.fgColor.rgb, "00FFFF00")  # so is the estimate
-        self.assertEqual(rows[1][15], "review")
-        self.assertIn("Age: faint", rows[1][16])
+        self.assertEqual(rows[1][-1], "Age: faint")  # one short note; the estimate's yellow needs none
         self.assertIsNone(rows[2][2])
-        self.assertIn("not estimated (Age \"19 1/2\" isn't a plain number)", rows[2][16])
+        self.assertEqual(ws.cell(3, 3).fill.fgColor.rgb, "00FFFF00")
+        self.assertEqual(rows[2][-1], "Birth Year (Estimated): not worked out, age \"19 1/2\"")
+
+    def test_notes_only_for_unsure_cells_and_kept_short(self):
+        long = ("Discharge note ('Discharged Sec. 7 Act 311-1926, Capt. Spillman') has no year of its own and "
+                "the left margin date matches the expiration; checked twice")
+        self.seed(self.img("1.jpg"), {**SAMPLE, "age": "", "discharge_year": "1942"}, review=("discharge_year",))
+        tracker = load_tracker(self.cache)
+        rec = next(iter(tracker["images"].values()))
+        rec["fields"]["discharge_year"]["rows"][0]["note"] = long
+        save_tracker(self.cache, tracker)
+        self.run_cli()
+        wb, rows = self.records()
+        note = rows[1][-1]
+        self.assertTrue(note.startswith("Discharge Year: Discharge note ("), note)
+        self.assertLessEqual(len(note), len("Discharge Year: ") + 83)
+        self.assertNotIn("checked twice", note)
+        self.assertIsNone(rows[1][2])                              # blank age: no estimate,
+        self.assertNotEqual(wb["Records"].cell(2, 3).fill.fgColor.rgb, "00FFFF00")  # and no warning
 
     def test_partly_read_card_is_grey_and_incomplete(self):
         self.seed(self.img("1.jpg"), {"name": "A B", "crime": "Larceny"})
@@ -266,11 +287,39 @@ class ReadCardsTest(Fixture):
         self.run_cli()
         wb, rows = self.records()
         self.assertEqual(len(rows), 2)
-        self.assertEqual(rows[1][15], "incomplete")
-        self.assertIn("not read yet: Age, Birthplace", rows[1][16])
+        self.assertIsNone(rows[1][-1])  # not read yet isn't a doubt: grey, no note
         self.assertEqual(wb["Records"].cell(2, 2).fill.fgColor.rgb, "00D9D9D9")
         states = dict(wb["Cards"].iter_rows(min_row=2, values_only=True))
-        self.assertEqual(states, {"1.jpg": "included (some fields not read yet)", "2.jpg": "not read yet"})
+        self.assertTrue(states["1.jpg"].startswith("included (not read yet: Age, Birth"), states["1.jpg"])
+        self.assertEqual(states["2.jpg"], "not read yet")
+
+    def test_a_card_read_before_conviction_dates_existed_reads_only_those(self):
+        old = ("name", "age", "birthplace", "race", "received_day", "received_month", "received_year", "sex",
+               "parish", "home_address", "crime", "sentence", "discharge_year", "occupation")
+        p, back = self.img("1.jpg"), self.img("2.jpg")
+        tracker = load_tracker(self.cache)
+        for img, status in ((p, "done"), (back, SKIPPED)):
+            rec, _ = get_record(tracker, img, CARD)
+            rec["fields"] = {f: ({"status": "done", "rows": [{"row": 1, "value": "Male" if f == "sex" else
+                                  SAMPLE[f], "status": "ok", "note": ""}]} if status == "done" else
+                                 {"status": SKIPPED, "message": "not a card front (back)"}) for f in old}
+            rec["row_count"] = 1 if status == "done" else None
+        save_tracker(self.cache, tracker)
+        asked = []
+
+        def fake(img, folder, schema, prompt, on_row=None):
+            wanted = schema["properties"]["rows"]["items"]["required"][1:]
+            asked.append((img.name, wanted))
+            return reading({f: SAMPLE[f] for f in wanted})
+        self.run_cli("--read-missing", fake=fake)
+        self.assertEqual(asked, [("1.jpg", ["conviction_day", "conviction_month", "conviction_year"])])
+        saved = load_tracker(self.cache)["images"]
+        rec = saved[str(p.resolve())]
+        self.assertEqual(set(rec["fields"]), set(CARD_FIELDS))
+        self.assertEqual(rec["retired_fields"]["sex"]["rows"][0]["value"], "Male")  # kept aside, not lost
+        self.assertEqual({v["status"] for v in saved[str(back.resolve())]["fields"].values()}, {SKIPPED})
+        _, rows = self.records()
+        self.assertEqual(rows[1][8:11], ("3", "October", "1931"))
 
     def test_replaced_scan_drops_out_until_read_again(self):
         p = self.img("1.jpg")
@@ -298,6 +347,62 @@ class ReadCardsTest(Fixture):
         with self.assertRaises(SystemExit) as cm:
             self.run_cli()
         self.assertIn("Card scans folder not found", str(cm.exception.code))
+
+
+class CardValueTest(unittest.TestCase):
+    def test_minimum_maximum_sentences_become_ranges(self):
+        cases = {
+            "12 MONTHS MINIMUM 18 MONTHS MAXIMUM": "12-18 months",
+            "2 YEARS MINIMUM 3 YEARS MAXIMUM": "2-3 years",
+            "1 YEAR MINIMUM 2 YEARS MAXIMUM": "1-2 years",
+            "1 YEAR MINIMUM 1½ YEARS MAXIMUM": "1-1½ years",
+            "15 MONTHS MINIMUM 3 YEARS MAXIMUM": "15 months-3 years",
+            "5 YEARS": "5 years",
+            "1 YEAR": "1 year",
+            "LIFE": "Life",
+            "10 1/2 years": "10 1/2 years",
+            "5 YEARS and pay a fine of $100.00": "5 years and pay a fine of $100.00",
+        }
+        for raw, want in cases.items():
+            self.assertEqual(card_value("sentence", raw), want, raw)
+
+    def test_capitals_become_normal_capitals(self):
+        cases = {
+            "HEY": "Hey",
+            "WEST CARROLL": "West Carroll",
+            "ST. LANDRY": "St. Landry",
+            "ASSAULT WITH INTENT TO RAPE": "Assault with Intent to Rape",
+            "A DWELLING": "A Dwelling",
+            "GRAND LARCENY and Viol. Act 15 of 1928": "Grand Larceny and Viol. Act 15 of 1928",
+            "O'NEAL": "O'Neal",
+            "U.S. MAIL": "U.S. Mail",
+            "HENRY III": "Henry III",
+            "James Lee Davis": "James Lee Davis",
+            "McDonald": "McDonald",
+        }
+        for raw, want in cases.items():
+            self.assertEqual(card_value("crime", raw), want, raw)
+
+    def test_the_cache_keeps_the_text_as_typed(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / "cards").mkdir()
+            img = root / "cards" / "1.jpg"
+            img.write_bytes(b"1")
+            cache = root / "card_cache.json"
+            tracker = load_tracker(cache)
+            rec, _ = get_record(tracker, img, CARD)
+            store_fields(rec, {"sentence": [{"value": "12 MONTHS MINIMUM 18 MONTHS MAXIMUM", "status": "ok",
+                                             "note": ""}]}, "seed")
+            save_tracker(cache, tracker)
+            from card_workbook import write_card_workbook
+            write_card_workbook(load_tracker(cache), [img], root / "out.xlsx")
+            ws = load_workbook(root / "out.xlsx")["Records"]
+            col = 1 + CARD_COLUMNS.index("sentence")
+            self.assertEqual(ws.cell(2, col).value, "12-18 months")
+            saved = load_tracker(cache)["images"]
+            self.assertEqual(next(iter(saved.values()))["fields"]["sentence"]["rows"][0]["value"],
+                             "12 MONTHS MINIMUM 18 MONTHS MAXIMUM")
 
 
 class CardsWebTest(Fixture):

@@ -111,9 +111,11 @@ def main():
     except TrackerError as exc:
         sys.exit(f"STOPPED: {exc}")
 
-    waiting = [c for c in result["cards"] if not c[1].startswith("included")]
-    print(f"\nBuilt {out_path}: {result['included']} card(s) included, {len(waiting)} not yet "
-          f"(see its \"Cards\" sheet). The ledger workbooks were not touched.")
+    skipped = [c for c in result["cards"] if c[1].startswith("skipped")]
+    waiting = [c for c in result["cards"] if not c[1].startswith(("included", "skipped"))]
+    print(f"\nBuilt {out_path}: {result['included']} card(s) included, {len(waiting)} not yet, "
+          f"{len(skipped)} skipped as not a card front (see its \"Cards\" sheet). "
+          f"The ledger workbooks were not touched.")
 
 
 if __name__ == "__main__":

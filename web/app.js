@@ -906,7 +906,7 @@ function renderGuide() {
     h("div", { class: "card card-pad" }, h("h3", { style: "margin-bottom:12px" }, "Single-page cards (Cards tab)"),
       h("p", { class: "muted", style: "margin-bottom:10px;font-size:.9rem" }, "A different record: one printed card per prisoner, one scan per card, in its own folder and cache. Each field comes from one box:"),
       h("div", { class: "cols" }, [["Name", "Name line, top right"], ["Age", "Age"], ["Birthplace", "Nativity"], ["Race", "Race"],
-        ["Imprisonment day / month / year", "Date Received"], ["Sex", "not printed: judged from the card, flagged if unclear"],
+        ["Imprisonment day / month / year", "Date Received"], ["Conviction day / month / year", "Date of Conviction"],
         ["Parish", "Parish"], ["Home Address", "Home Address"], ["Crime", "Crime"], ["Sentence", "Term"],
         ["Discharge Year", "the discharge note (never an Expiration date)"], ["Occupation", "unlabeled, foot of Description and Marks"],
         ["Birth Year (Estimated)", "not read: Imprisonment Year − Age"]].map(([f, box]) => h("span", { class: "tracked", title: box }, `${f} ← ${box}`)))),

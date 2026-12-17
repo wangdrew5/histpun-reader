@@ -41,7 +41,8 @@ HALF_FIELDS = {
 # names are separate from the ledger's ten; see prompts.CARD_FIELD_SPECS.
 CARD = "card"
 CARD_FIELDS = ("name", "age", "birthplace", "race", "received_day", "received_month", "received_year",
-               "sex", "parish", "home_address", "crime", "sentence", "discharge_year", "occupation")
+               "conviction_day", "conviction_month", "conviction_year", "parish", "home_address", "crime",
+               "sentence", "discharge_year", "occupation")
 LAYOUTS = ("left", "right", CARD)
 
 PENDING, IN_PROGRESS, DONE, ERROR, NOT_ON_PAGE = "pending", "in_progress", "done", "error", "not_on_page"
@@ -95,6 +96,19 @@ def _fresh_fields(half: str) -> dict:
     if half == CARD:
         return {f: {"status": PENDING} for f in CARD_FIELDS}
     return {f: {"status": PENDING if f in HALF_FIELDS[half] else NOT_ON_PAGE} for f in FIELDS}
+
+
+def _sync_card_fields(rec: dict) -> None:
+    """Card fields were added or dropped since this record was made: a new
+    field starts pending (or skipped, on a scan already skipped as not a card
+    front), and a dropped one is kept aside under "retired_fields"."""
+    reason = skip_reason(rec)
+    for f in CARD_FIELDS:
+        if f not in rec["fields"]:
+            rec["fields"][f] = ({"status": SKIPPED, "updated": now_iso(), "message": reason} if reason
+                                else {"status": PENDING})
+    for f in [f for f in rec["fields"] if f not in CARD_FIELDS]:
+        rec.setdefault("retired_fields", {})[f] = rec["fields"].pop(f)
 
 
 def moved_record(tracker: dict, path: Path, half: str):
@@ -153,6 +167,8 @@ def get_record(tracker: dict, path: Path, half: str):
         rec["fields"] = _fresh_fields(half)
         return rec, (f"{path.name}: the image file changed since it was read -- its saved readings "
                      f"({', '.join(sorted(kept)) or 'none'}) were set aside and will be re-read")
+    if half == CARD and set(rec["fields"]) != set(CARD_FIELDS):
+        _sync_card_fields(rec)
     return rec, None
 
 

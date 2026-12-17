@@ -273,12 +273,20 @@ CARD_FIELD_SPECS = {
         "guide": "the YEAR from the same \"Date Received\" box, as four digits (e.g. \"1931\"). If only two "
                  "digits are written, copy them as written and use status \"review\".",
     },
-    "sex": {
-        "heading": "Sex",
-        "guide": "\"Male\" or \"Female\". This is NOT a printed box: judge it from the card -- the given "
-                 "name, and any word such as \"Female\", \"Fem.\", \"Woman\", or a women's section/camp "
-                 "note. Status \"ok\" only when the card makes it clear (e.g. an unambiguously male or "
-                 "female given name and nothing contrary); otherwise \"review\" with a short note.",
+    "conviction_day": {
+        "heading": "Conviction Day",
+        "guide": "the DAY of the month from the \"Date of Conviction\" box only (e.g. \"October 3rd 1931\" -> "
+                 "\"3\"), as digits without \"th\"/\"rd\". Never from \"Date Received\" or any \"Expiration\" box.",
+    },
+    "conviction_month": {
+        "heading": "Conviction Month",
+        "guide": "the MONTH from the same \"Date of Conviction\" box, as the full English month name (\"Oct.\" "
+                 "-> \"October\").",
+    },
+    "conviction_year": {
+        "heading": "Conviction Year",
+        "guide": "the YEAR from the same \"Date of Conviction\" box, as four digits (e.g. \"1931\"). If only "
+                 "two digits are written, copy them as written and use status \"review\".",
     },
     "parish": {
         "heading": "Parish",
@@ -305,9 +313,10 @@ CARD_FIELD_SPECS = {
                  "handwritten at the bottom right (e.g. \"Discharged October 18 1933 - C. H. Jones\" -> "
                  "\"1933\"). Never take it from \"Expiration Full Time\", \"Expiration Single Commuted Time\" "
                  "or \"Expiration of Term With All Commutation\" -- those are scheduled dates, not a "
-                 "discharge. If there is no such note, value is \"\" with status \"ok\". If the note is not a "
-                 "plain discharge (e.g. pardoned, paroled, died, escaped, transferred), give its year with "
-                 "status \"review\" and say which in the note.",
+                 "discharge. If there is no such note, value is \"\" with status \"ok\". A parole, pardon, "
+                 "reprieve or release on commutation counts: give its year with status \"ok\" (when several "
+                 "are noted, the first time he left). Use \"review\" only if the year is hard to read, or the "
+                 "card says he died, escaped or was transferred rather than released.",
     },
     "occupation": {
         "heading": "Occupation",
@@ -350,9 +359,9 @@ If it IS a card front, return exactly ONE row, with row_number 1, holding these 
 {listing}
 
 Each field is an object with:
-- value: the entry as written. Do not correct spelling, modernize wording, expand abbreviations, or paraphrase -- except where a field above says how to write it (the received day, month and year; sex; discharge year).
-- status: "ok" unless you genuinely cannot read the entry, or a field above says to use "review"; then "review".
-- note: only when status is "review" -- briefly say why. Otherwise "".
+- value: the entry as written. Do not correct spelling, modernize wording, expand abbreviations, or paraphrase -- except where a field above says how to write it (the received and conviction day, month and year; discharge year).
+- status: "ok" unless you are genuinely unsure of the entry (hard to read, or two readings are possible), or a field above says to use "review"; then "review". Crossed-out or corrected entries you can read are "ok": give the entry that stands.
+- note: only when status is "review" -- at most 8 words saying why (e.g. "last digit smudged", "23 or 28"). Otherwise "".
 
 Critical rules:
 - Take each value from the box named for it. Boxes with similar headings (Date of Conviction / Date Received / Expiration..., Nativity / Birthplace of Father / Birthplace of Mother, Home Address / Address of Relative or Friend) are different fields.
