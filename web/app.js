@@ -604,7 +604,7 @@ const LAUNCHERS = { crime: "run_batch.sh", complexion: "run_complexion_batch.sh"
 function launcherName(id) { return LAUNCHERS[id] || id; }
 
 function lineClass(line) {
-  if (/^(ERROR|STOPPED|MISMATCH|CONFLICT|EXCEL WRITE ERROR|Traceback)/.test(line.trim())) return "l-err";
+  if (/^(ERROR|STOPPED|MISMATCH|CONFLICT|EXCEL WRITE ERROR|Traceback|NOT SIGNED IN)/.test(line.trim())) return "l-err";
   if (/^(OK \(|Done\.|Built |Saved |Wrote )/.test(line.trim())) return "l-ok";
   if (/(SUBSCRIPTION LIMIT|WARNING|NOTE:|Skipping|Nothing to)/.test(line)) return "l-warn";
   if (/^\s+(reading row|using the)/.test(line)) return "l-dim";

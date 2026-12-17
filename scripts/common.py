@@ -117,17 +117,34 @@ def backup_workbook(workbook_path: Path, backup_dir: Path) -> Path:
     return dest
 
 
-def record_rate_limit(progress: dict, progress_path: Path, name: str, message: str, processed: int):
-    """Shared stop-on-usage-limit handling for the two workbook pipelines."""
-    reset_text = message.strip()
-    print("SUBSCRIPTION LIMIT REACHED.")
-    print(f"  {reset_text}")
+# Results from claude_cli that mean "stop the whole run now": a usage limit,
+# or the CLI being signed out. Either way the image goes back to pending.
+STOP_KINDS = ("rate_limit", "signed_out")
+SIGN_IN_COMMAND = "claude auth login"
+
+
+def stop_lines(result: dict, kept: str) -> list:
+    """What to print when a call comes back with one of STOP_KINDS. `kept`
+    says what survives, e.g. "finished fields are kept"."""
+    message = (result.get("message") or "").strip()
+    if result["kind"] == "signed_out":
+        return ["NOT SIGNED IN TO CLAUDE -- stopped before trying any more images.",
+                f"  {message.splitlines()[0] if message else 'the claude CLI is not signed in'}",
+                f"Sign in again (in a terminal: {SIGN_IN_COMMAND}), then re-run the same command -- {kept}."]
+    return ["SUBSCRIPTION LIMIT REACHED.", f"  {message}",
+            f"Re-run the same command after the reset -- {kept}."]
+
+
+def record_stop(progress: dict, progress_path: Path, name: str, result: dict, processed: int):
+    """Shared stop handling (usage limit or signed out) for the two workbook pipelines."""
+    lines = stop_lines(result, "already-done images will be skipped automatically")
+    for line in lines[:2]:
+        print(line)
     progress[name] = {
         "status": "pending",
-        "note": f"stopped before processing: {reset_text}",
+        "note": f"stopped before processing: {lines[1].strip()}",
         "timestamp": now_iso(),
     }
     save_progress(progress_path, progress)
     print(f"\nStopped after {processed} image(s) this run. Progress saved to:\n  {progress_path}")
-    print("Re-run the exact same command after the reset time above -- "
-          "already-done images will be skipped automatically.")
+    print(lines[2])

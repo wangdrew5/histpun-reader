@@ -24,7 +24,8 @@ from common import (
     load_config,
     load_progress,
     now_iso,
-    record_rate_limit,
+    STOP_KINDS,
+    record_stop,
     save_progress,
     select_images,
 )
@@ -145,7 +146,7 @@ def get_page_rows(img_path, tracker, tracker_path, extract, on_row) -> dict:
     mark(rec, wanted, IN_PROGRESS)
     save_tracker(tracker_path, tracker)
     result = extract(img_path, on_row)
-    if result["kind"] == "rate_limit":
+    if result["kind"] in STOP_KINDS:
         mark(rec, wanted, PENDING)
         save_tracker(tracker_path, tracker)
         return result
@@ -187,8 +188,8 @@ def process_images(todo, sheet, book, header_map, start_row, progress, progress_
 
         result = get_page_rows(img_path, tracker, tracker_path, extract, on_row)
 
-        if result["kind"] == "rate_limit":
-            record_rate_limit(progress, progress_path, name, result["message"], processed)
+        if result["kind"] in STOP_KINDS:
+            record_stop(progress, progress_path, name, result, processed)
             return {"processed": processed, "flagged": flagged_total, "stopped": True}
 
         if result["kind"] == "error":

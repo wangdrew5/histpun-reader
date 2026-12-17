@@ -175,7 +175,7 @@ class Checker:
         if res["kind"] == "rate_limit":
             self.stopped = f"subscription usage limit reached: {res['message']}"
             raise StopReading(self.stopped)
-        if res["kind"] == "error" and AUTH_RE.search(res.get("message", "")):
+        if res["kind"] == "signed_out" or (res["kind"] == "error" and AUTH_RE.search(res.get("message", ""))):
             self.auth_problem = res["message"].split(" | ")[0][:300]
             self.stopped = f"Claude CLI login problem: {self.auth_problem}"
             self.out(f"LOGIN PROBLEM: {self.auth_problem}")

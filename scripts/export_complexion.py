@@ -27,6 +27,8 @@ from openpyxl.styles import Font
 
 from claude_cli import call_claude_vision
 from common import (
+    STOP_KINDS,
+    stop_lines,
     SCRIPTS_DIR,
     add_selection_args,
     configure_stdout,
@@ -156,12 +158,11 @@ def main():
 
         result = call_claude_vision(img_path, images_folder, COMPLEXION_SCHEMA, COMPLEXION_PROMPT_TEMPLATE, on_row=on_row)
 
-        if result["kind"] == "rate_limit":
+        if result["kind"] in STOP_KINDS:
             mark(rec, ["race"], PENDING)
             save_tracker(tracker_path, tracker)
-            print("SUBSCRIPTION LIMIT REACHED.")
-            print(f"  {result['message'].strip()}")
-            print("Re-run the same command after the reset -- finished images are skipped.")
+            for line in stop_lines(result, "finished images are skipped"):
+                print(line)
             break
         try:
             if result["kind"] == "error":

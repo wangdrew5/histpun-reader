@@ -43,6 +43,7 @@ On purpose, they handle a failed image differently:
 |---|---|---|---|
 | Claude error / malformed reading on one image | record it, **continue** | **stop** the run | skip it; **stop after two in a row** |
 | New field's row count disagrees with fields already done for that image | record it, **continue** | **stop** | **stop** |
+| Claude CLI signed out, or a usage limit | **stop** at once; that image goes back to pending | **stop** at once | **stop** at once; that image goes back to pending |
 | Crash in the middle of writing a page | **manual**: y/N prompt next run, clean up by hand | **automatic**: resumes from the saved reading | n/a: the export is rebuilt from the cache and swapped in whole |
 
 ---
@@ -685,7 +686,8 @@ The same rules as the ledger apply (section 6): only fields not saved yet
 are read, all of one card's missing fields in one Claude call; a reading is
 checked and saved before any output; a replaced scan is set aside and read
 again; a failed card is skipped, two failures in a row stop the run; a usage
-limit stops cleanly. Two extra checks:
+limit or a signed-out `claude` CLI stops cleanly at the first card (sign in
+again with `claude auth login`). Two extra checks:
 
 - **Is it a card front?** Every reading first says whether the scan is the
   front of a card. Some scans are a card's **back**: mostly blank, maybe a

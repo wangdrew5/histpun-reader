@@ -215,6 +215,25 @@ class ReadCardsTest(Fixture):
         self.assertNotIn("Two images in a row failed", text)
         self.assertIn("1 card(s) included", text)
 
+    def test_signed_out_stops_at_once_and_loses_nothing(self):
+        for n in ["1.jpg", "2.jpg", "3.jpg"]:
+            self.img(n)
+        calls = []
+
+        def fake(img, *a, **k):
+            calls.append(img.name)
+            return {"kind": "signed_out", "message": "Failed to authenticate: OAuth session expired"}
+        text = self.run_cli("--read-missing", fake=fake)
+        self.assertEqual(calls, ["1.jpg"])
+        self.assertIn("NOT SIGNED IN TO CLAUDE", text)
+        self.assertIn("claude auth login", text)
+        self.assertNotIn("ERROR on", text)
+        statuses = {v["status"] for rec in load_tracker(self.cache)["images"].values() for v in rec["fields"].values()}
+        self.assertEqual(statuses, {PENDING})
+        # Signed back in: the same command reads it.
+        text = self.run_cli("--read-missing", fake=lambda img, *a, **k: reading(SAMPLE))
+        self.assertIn("3 card(s) included", text)
+
     def test_a_reading_without_a_page_verdict_is_rejected(self):
         self.img("1.jpg")
 

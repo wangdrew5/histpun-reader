@@ -18,7 +18,7 @@ from pathlib import Path
 from openpyxl import Workbook
 from openpyxl.styles import Font, PatternFill
 
-from common import extract_number, list_images, natural_key, now_iso, select_images
+from common import STOP_KINDS, extract_number, list_images, natural_key, now_iso, select_images, stop_lines
 from field_tracker import (
     HALF_FIELDS,
     AlignmentMismatch,
@@ -155,12 +155,11 @@ def run_field_export(*, fields, headings, half, images_folder: Path, tracker_pat
 
         result = extract(img_path, wanted, on_row)
 
-        if result["kind"] == "rate_limit":
+        if result["kind"] in STOP_KINDS:
             mark(rec, wanted, PENDING)
             save_tracker(tracker_path, tracker)
-            print("SUBSCRIPTION LIMIT REACHED.")
-            print(f"  {result['message'].strip()}")
-            print("Re-run the same command after the reset -- finished fields are kept.")
+            for line in stop_lines(result, "finished fields are kept"):
+                print(line)
             summary["stopped"] = True
             break
 

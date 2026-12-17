@@ -102,6 +102,20 @@ class CrimeLoopTest(unittest.TestCase):
         self.assertEqual(extract.calls, ["3.jpg"])
         self.assertEqual(load_progress(self.progress_path)["3.jpg"]["status"], "pending")
 
+    def test_signed_out_stops_and_records_pending(self):
+        extract = scripted([{"kind": "signed_out", "message": "Not logged in"}])
+        out = io.StringIO()
+        with redirect_stdout(out):
+            summary = process_images([self.images / n for n in ["3.jpg", "5.jpg"]], self.sheet, self.book,
+                                     self.sheet.header_map, 3, self.progress, self.progress_path, extract,
+                                     self.tracker, self.tracker_path)
+        self.assertTrue(summary["stopped"])
+        self.assertEqual(extract.calls, ["3.jpg"])
+        progress = load_progress(self.progress_path)["3.jpg"]
+        self.assertEqual(progress["status"], "pending")
+        self.assertIn("Not logged in", progress["note"])
+        self.assertIn("claude auth login", out.getvalue())
+
 
 class ExportLoopTest(unittest.TestCase):
     def setUp(self):

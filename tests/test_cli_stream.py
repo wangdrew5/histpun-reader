@@ -167,10 +167,22 @@ class CallClaudeVisionTest(unittest.TestCase):
         self.assertEqual(result["kind"], "rate_limit")
 
     def test_error_envelope_leads_with_reason(self):
-        events = [{"type": "result", "is_error": True, "result": "Not logged in"}]
+        events = [{"type": "result", "is_error": True, "result": "Model not available"}]
         result, _ = self.call(stream_script(events, exit_code=1))
         self.assertEqual(result["kind"], "error")
-        self.assertTrue(result["message"].startswith("Not logged in"))
+        self.assertTrue(result["message"].startswith("Model not available"))
+
+    def test_expired_sign_in_is_signed_out_not_an_image_error(self):
+        # The exact reply seen when the CLI's sign-in had expired.
+        events = [{"type": "result", "is_error": True, "duration_api_ms": 0, "session_id": "ca3910ac-4290-a9ee",
+                   "result": "Failed to authenticate: OAuth session expired and could not be refreshed"}]
+        result, _ = self.call(stream_script(events, exit_code=1))
+        self.assertEqual(result["kind"], "signed_out")
+        self.assertEqual(result["message"], "Failed to authenticate: OAuth session expired and could not be refreshed")
+
+    def test_not_logged_in_on_stderr_is_signed_out(self):
+        result, _ = self.call(stream_script([], exit_code=1, stderr="Not logged in. Please run /login"))
+        self.assertEqual(result["kind"], "signed_out")
 
     def test_on_row_error_becomes_error_result_and_stops_child(self):
         events = [delta('{"rows": [{"row_number": 1')]

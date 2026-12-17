@@ -25,6 +25,14 @@ RATE_LIMIT_RE = re.compile(
     re.IGNORECASE,
 )
 
+# The CLI isn't signed in, or its sign-in expired: every further call would
+# fail the same way, so the run stops at once (kind "signed_out").
+SIGNED_OUT_RE = re.compile(
+    r"failed to authenticate|not logged in|authentication_error|oauth (session|token)|"
+    r"invalid api key|please run /login|login (has )?expired",
+    re.IGNORECASE,
+)
+
 ROW_START_RE = re.compile(r'"row_number"\s*:\s*\d+')
 
 RESIZE_CACHE_DIR = Path(__file__).parent / ".resize_cache"
@@ -261,6 +269,9 @@ def call_claude_structured(prompt: str, schema: dict, add_dir: Path, on_row=None
     # we truly have nothing structured to work with.
     if result_envelope is not None and result_envelope.get("is_error"):
         dumped = json.dumps(result_envelope)[:2000]
+        reason_text = str(result_envelope.get("result") or result_envelope.get("errors") or "")
+        if SIGNED_OUT_RE.search(reason_text + "\n" + stderr_text):
+            return {"kind": "signed_out", "message": reason_text.strip() or stderr_text.strip()[-500:]}
         if RATE_LIMIT_RE.search(dumped):
             reset_msg = result_envelope.get("result")
             return {"kind": "rate_limit", "message": reset_msg if isinstance(reset_msg, str) and reset_msg else dumped}
@@ -270,6 +281,8 @@ def call_claude_structured(prompt: str, schema: dict, add_dir: Path, on_row=None
         return {"kind": "error", "message": f"{reason} | {dumped}" if reason else dumped}
 
     if returncode != 0:
+        if SIGNED_OUT_RE.search(combined):
+            return {"kind": "signed_out", "message": combined.strip()[-500:]}
         if RATE_LIMIT_RE.search(combined):
             return {"kind": "rate_limit", "message": combined.strip()[-2000:]}
         return {"kind": "error", "message": combined.strip()[-2000:]}

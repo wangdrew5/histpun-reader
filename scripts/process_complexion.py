@@ -41,7 +41,8 @@ from common import (
     load_config,
     load_progress,
     now_iso,
-    record_rate_limit,
+    STOP_KINDS,
+    record_stop,
     save_progress,
     select_images,
 )
@@ -267,10 +268,10 @@ def read_page(img_path, target, extract, progress, progress_path, processed, rec
         print(f"    reading row {n} of {_img} ...")
 
     result = extract(img_path, on_row)
-    if result["kind"] == "rate_limit":
+    if result["kind"] in STOP_KINDS:
         mark(rec, ["race"], PENDING)
         save_tracker(tracker_path, tracker)
-        record_rate_limit(progress, progress_path, name, result["message"], processed)
+        record_stop(progress, progress_path, name, result, processed)
         return None
     try:
         if result["kind"] == "error":
