@@ -15,7 +15,9 @@ sys.path.insert(0, str(SCRIPTS))
 
 from common import configure_stdout, list_images, select_images  # noqa: E402
 
-RUNNABLE = {"process_reports", "process_complexion", "export_complexion"}
+RUNNABLE = {"process_reports", "process_complexion", "export_complexion",
+            "export_age_birthplace", "export_conviction", "migrate_tracking", "build_workbook", "web_app",
+            "read_cards"}
 
 
 def run_python(code: str) -> str:
@@ -29,7 +31,9 @@ def run_python(code: str) -> str:
 class ImportSideEffectsTest(unittest.TestCase):
     def test_no_module_imports_xlwings_at_import_time(self):
         for module in ["export_complexion", "process_complexion", "process_reports",
-                       "excel_sheet", "claude_cli", "common", "prompts"]:
+                       "export_age_birthplace", "export_conviction", "migrate_tracking", "build_workbook", "web_app",
+                       "excel_sheet", "claude_cli", "common", "prompts", "field_tracker", "field_export",
+                       "read_cards", "card_workbook"]:
             with self.subTest(module=module):
                 self.assertEqual(
                     run_python(f"import sys, {module}; print('xlwings' in sys.modules)"), "False")
@@ -38,7 +42,7 @@ class ImportSideEffectsTest(unittest.TestCase):
         # stdout is a pipe here, so it starts out not line-buffered.
         self.assertEqual(run_python(
             "import sys; before = sys.stdout.line_buffering\n"
-            "import process_reports, process_complexion, export_complexion\n"
+            "import process_reports, process_complexion, export_complexion, export_age_birthplace\n"
             "print(before, sys.stdout.line_buffering)"), "False False")
 
     def test_configure_stdout_line_buffers_a_redirected_stream(self):
@@ -72,6 +76,12 @@ class LayoutTest(unittest.TestCase):
             "run_batch.sh": ["--limit", "--only", "--config"],
             "run_complexion_batch.sh": ["--limit", "--only", "--config"],
             "run_complexion_export.sh": ["--limit", "--only", "--config", "--out"],
+            "run_age_birthplace_export.sh": ["--limit", "--only", "--config", "--out"],
+            "run_conviction_export.sh": ["--limit", "--only", "--config", "--out"],
+            "run_tracking_migration.sh": ["--apply", "--config", "--complexion-config", "--complexion-export"],
+            "run_new_workbook.sh": ["--out", "--read-missing", "--only", "--limit", "--config", "--complexion-config"],
+            "run_web.sh": ["--port", "--no-browser", "--config", "--complexion-config", "--cards-config"],
+            "run_cards.sh": ["--out", "--read-missing", "--only", "--limit", "--images", "--config"],
         }
         for launcher, flags in expected.items():
             with self.subTest(launcher=launcher):

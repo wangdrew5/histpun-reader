@@ -55,21 +55,28 @@ def prepare_image_for_reading(image_path: Path) -> Path:
         return image_path  # fall back to the original if downscaling fails for any reason
 
 
-def build_cli_cmd(prompt: str, schema: dict, add_dir: Path) -> list:
-    return [
+def build_cli_cmd(prompt: str, schema: dict, add_dir: Path, model: str = None, effort: str = "low",
+                  extra_dirs=()) -> list:
+    """The Reader pipelines call this with the defaults, which give exactly
+    the original command. The Checker passes a model, an effort level, and
+    the folder holding its own crops (extra_dirs)."""
+    cmd = [
         "claude", "-p", prompt,
         "--output-format", "stream-json",
         "--include-partial-messages",
         "--verbose",
         "--json-schema", json.dumps(schema),
         "--allowedTools", "Read",
-        "--add-dir", str(add_dir), str(RESIZE_CACHE_DIR),
+        "--add-dir", str(add_dir), *(str(d) for d in extra_dirs), str(RESIZE_CACHE_DIR),
         "--no-session-persistence",
         "--strict-mcp-config",       # skip unrelated project MCP servers (Gmail/Drive/etc.) -- pure latency for this task
         "--disable-slash-commands",  # skip skill loading -- not needed for a fixed extraction prompt
-        "--effort", "low",           # straightforward transcription; low effort cut latency ~5x in testing with no accuracy loss observed
+        "--effort", effort,          # Reader: low -- straightforward transcription; cut latency ~5x in testing with no accuracy loss observed
         "--exclude-dynamic-system-prompt-sections",  # keeps the cached system-prompt prefix byte-identical across calls -- more cache hits, zero behavior change
     ]
+    if model:
+        cmd += ["--model", model]
+    return cmd
 
 
 def _pump(stream, sink):
@@ -180,13 +187,24 @@ def run_cli_stream(cmd: list, timeout: float, on_line) -> dict:
 
 
 def call_claude_vision(image_path: Path, add_dir: Path, schema: dict, prompt_template: str,
-                       on_row=None, timeout: float = CLI_TIMEOUT_SECONDS) -> dict:
+                       on_row=None, timeout: float = CLI_TIMEOUT_SECONDS, model: str = None,
+                       effort: str = "low") -> dict:
     """Runs the CLI in streaming mode and calls on_row(n) each time a new
     row starts arriving in the model's output, so the caller can print live
     per-row progress instead of waiting silently for the whole image."""
     read_path = prepare_image_for_reading(image_path)
     prompt = prompt_template.format(image_path=read_path)
-    cmd = build_cli_cmd(prompt, schema, add_dir)
+    return call_claude_structured(prompt, schema, add_dir, on_row=on_row, timeout=timeout,
+                                  model=model, effort=effort)
+
+
+def call_claude_structured(prompt: str, schema: dict, add_dir: Path, on_row=None,
+                           timeout: float = CLI_TIMEOUT_SECONDS, model: str = None, effort: str = "low",
+                           extra_dirs=()) -> dict:
+    """One streaming CLI call with a ready-made prompt (which may name several
+    image files). The schema must have a top-level "rows" list. On success the
+    whole structured reply is returned too, as "structured"."""
+    cmd = build_cli_cmd(prompt, schema, add_dir, model=model, effort=effort, extra_dirs=extra_dirs)
 
     state = {"buffer": "", "rows_seen": 0, "result": None}
 
@@ -270,4 +288,5 @@ def call_claude_vision(image_path: Path, add_dir: Path, schema: dict, prompt_tem
     if not isinstance(rows, list):
         return {"kind": "error", "message": "Schema response missing a 'rows' list"}
 
-    return {"kind": "ok", "rows": rows, "cost_usd": result_envelope.get("total_cost_usd")}
+    return {"kind": "ok", "rows": rows, "structured": structured,
+            "cost_usd": result_envelope.get("total_cost_usd")}

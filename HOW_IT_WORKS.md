@@ -1,26 +1,49 @@
 # How this pipeline works
 
-Two independent scripts fill in your convict-register spreadsheet from scanned
-ledger pages (a third only exports complexion readings to their own file), using the `claude` CLI's built-in vision (your subscription
-login — no OCR engine, no separate API billing):
+**Easiest way in:** `./run_web.sh` opens a local web page with the status of
+every page and field, a diagram of the pipeline, a "needs you" list, and a
+Run tab where you tick the columns and pick the scans to read (section 9). It runs the same scripts,
+so everything in this document still applies.
+
+Two scripts fill in your convict-register spreadsheet from scanned ledger
+pages, and three more export readings to their own files, all using the
+`claude` CLI's built-in vision (your subscription login — no OCR engine, no
+separate API billing):
+
+All scans are in one folder, `images/`. **Even file numbers are left-hand
+pages, odd numbers right-hand pages** (`90.jpg` + `91.jpg` is one page), so
+each script takes only its half's numbers (`page_half` / `list_images` in
+`scripts/common.py`). Both configs point at `images/`. Scans moved there from
+the old `images_complexion/` folder keep their finished fields: the field
+cache moves a record to the new path when the file's contents are identical.
 
 | Script | Reads from | Writes to | Command |
 |---|---|---|---|
-| `scripts/process_reports.py` | `images/` (right-hand pages: Offence/Parish/Residence) | Crime, Parish, Home Address, Status Notes, File Name | `./run_batch.sh` |
-| `scripts/process_complexion.py` | `images_complexion/` (left-hand pages: Name/Age/Complexion) | Race, Status Notes (appended) | `./run_complexion_batch.sh` |
-| `scripts/export_complexion.py` | `images_complexion/` | a separate `complexion_export.xlsx` (Image, Complexion) — never the main workbook | `./run_complexion_export.sh` |
+| `scripts/process_reports.py` | `images/`, odd numbers (right-hand pages: Offence/Parish/Residence) | Crime, Parish, Home Address, Status Notes, File Name | `./run_batch.sh` |
+| `scripts/process_complexion.py` | `images/`, even numbers (left-hand pages: Name/Age/Complexion) | Race, Status Notes (appended) | `./run_complexion_batch.sh` |
+| `scripts/export_complexion.py` | `images/`, even numbers | a separate `complexion_export.xlsx` (Image, Complexion) — never the main workbook | `./run_complexion_export.sh` |
+| `scripts/export_age_birthplace.py` | `images/`, even numbers | a separate `age_birthplace_export.xlsx` (Image, Row Number, Age, Birthplace, Status, Notes) | `./run_age_birthplace_export.sh` |
+| `scripts/export_conviction.py` | `images/`, odd numbers | a separate `conviction_export.xlsx` (Image, Row Number, Occupation, Time of Conviction, When Received, Status, Notes) | `./run_conviction_export.sh` |
+| `scripts/build_workbook.py` | the field cache (both halves); with `--read-missing` also the images | a **new** workbook, `convict_records_new.xlsx` by default: one row per person, never the old workbook | `./run_new_workbook.sh` |
+| `scripts/read_cards.py` | `cards/` (single-page convict cards, one person per scan); with `--read-missing` also the images | `card_cache.json` and a separate `card_records.xlsx` (section 15) | `./run_cards.sh` |
+| `scripts/web_app.py` | everything above (read only) | nothing itself; it runs the commands above | `./run_web.sh` |
+| `scripts/migrate_tracking.py` | the old progress files, workbook, and `complexion_export.xlsx` (read only) | `field_cache.json` (only with `--apply`) | `./run_tracking_migration.sh` |
 
-The three scripts are just entry points. What they share lives in four
-small modules next to them (see the file map), and no script imports
-another. They all follow the same safety philosophy: **never guess, never
+All exports take `--only FILENAME`, `--limit N`, `--config PATH`, and
+`--out PATH`. Every reading, from any command, is saved first to one shared
+**field cache** (`field_cache.json`, section 6), so no field is paid for
+twice.
+The scripts are just entry points. What they share lives in six small
+modules next to them (see the file map), and no script imports another. They all follow the same safety philosophy: **never guess, never
 overwrite real data, stop rather than silently misalign.**
 
 On purpose, they handle a failed image differently:
 
-| | crime (`run_batch.sh`) | complexion (`run_complexion_batch.sh`) | export (`run_complexion_export.sh`) |
+| | crime (`run_batch.sh`) | complexion (`run_complexion_batch.sh`) | the three exports |
 |---|---|---|---|
-| Claude error on one image | record it, **continue** | **stop** the run | skip it; **stop after two in a row** |
-| Crash in the middle of writing a page | **manual**: y/N prompt next run, clean up by hand | **automatic**: resumes from the saved reading | n/a (saves after each image) |
+| Claude error / malformed reading on one image | record it, **continue** | **stop** the run | skip it; **stop after two in a row** |
+| New field's row count disagrees with fields already done for that image | record it, **continue** | **stop** | **stop** |
+| Crash in the middle of writing a page | **manual**: y/N prompt next run, clean up by hand | **automatic**: resumes from the saved reading | n/a: the export is rebuilt from the cache and swapped in whole |
 
 ---
 
@@ -144,8 +167,9 @@ line-buffers output so progress shows live even when redirected to a log.
 It runs from each `main()`, not at import.
 
 `progress.json` (crime pipeline) and `progress_complexion.json` (complexion
-pipeline) are the memory between runs. For every image, one entry records
-its outcome:
+pipeline) record what has been **written to the workbook** — not what has
+been read (that's the field cache, section 6). For every image, one entry
+records its outcome:
 
 ```json
 "53.jpg": {
@@ -159,7 +183,10 @@ its outcome:
 
 - Anything already `"done"` is skipped on the next run — this is what makes
   `./run_batch.sh` safe to just re-run after adding new images, after a
-  crash, or after a subscription-limit stop.
+  crash, or after a subscription-limit stop. A page that's *read* (done in
+  the field cache) but not yet *written* is still processed: it's written
+  from the saved reading without calling Claude. A finished reading never
+  causes an unfinished workbook write to be skipped.
 - Before reading an image, it is marked `"in_progress"` and the file is
   saved immediately. Cells are only written after a *complete* successful
   extraction, but a crash *during* the writes can still leave a page half
@@ -181,8 +208,13 @@ its outcome:
 This is the simpler of the two: **append-only.** For each new image, in
 filename order:
 
-1. Send it to Claude with `EXTRACTION_SCHEMA` (`row_number`, `crime`,
-   `parish`, `home_address`, `status`, `notes` per row).
+1. Take its offence/parish/residence from the field cache if all three are
+   done for this exact image file; otherwise send it to Claude with
+   `EXTRACTION_SCHEMA` (`row_number`, `crime`, `parish`, `home_address`,
+   `status`, `notes` per row), check the reading (rows numbered 1..N, no
+   empty reading), and save it to the cache before touching the workbook.
+   The Crime column is the cache's `offence` field and Home Address is
+   `residence`; the one row-level status/note is kept on all three fields.
 2. Write each row into the next available spreadsheet rows, filling Crime,
    Parish, Home Address, File Name (the source image, for traceability), and
    Status Notes (`"OK"` or `"REVIEW: <reason>"`).
@@ -248,17 +280,23 @@ and each one still finds its own correct partner independently.
 
 ### Resuming without re-reading images
 
-Once a page has been read, its rows are saved in its
-`progress_complexion.json` entry (`"extracted"`) *before* any cell is
-written, and stay there until the page is `"done"`. A re-run after a crash,
-a conflict, or a misalignment reuses that saved reading instead of calling
-Claude again (as long as it's for the same partner page). A crash halfway
+Once a page has been read and its row count matches the partner page, the
+reading is saved *before* any cell is written: to the field cache as the
+`race` field (tied to that exact image file), and, as before, to the page's
+`progress_complexion.json` entry (`"extracted"`). A re-run after a crash, a
+conflict, or a misalignment reuses it instead of calling Claude again: the
+field cache first, then an `"extracted"` copy for the same partner page.
+A race reading made by the complexion export is reused the same way. A
+conflict or misalignment is about the *workbook*; the reading itself stays
+done. A crash halfway
 through a page is then finished safely: rows already written agree with the
 saved reading and are kept, and the rest are filled in. The "left in
 progress, continue anyway?" prompt is gone from this script for that reason.
 
-To force a fresh reading, delete the image's entry. A row-count mismatch is
-not cached, because re-reading is how that gets fixed.
+To force a fresh reading, delete the image's entry here *and* set its `race`
+status to `"pending"` in the field cache. A fresh reading whose count doesn't
+match the partner page is not cached (its `race` goes to `error`), because
+re-reading is how that gets fixed.
 
 Entry statuses: `done`; `in_progress` (reading saved, writes may be
 partial); `conflict` (with a `conflicts` list); `misaligned` (with the
@@ -310,32 +348,293 @@ every row still says the right filename and it can't be detected.
 
 ---
 
-## 5. File map
+## 5. Source layout (checked against the scans)
+
+Each opened ledger page is photographed as two images with consecutive
+numbers. The page number is printed at the top of both (e.g. 48, 123).
+
+| Image | Folder | Printed columns (fields this project tracks in bold) |
+|---|---|---|
+| even, e.g. `100.jpg`: **left half** | `images/` | Registered No., **Name**, **Age**, Height, Weight, **Complexion** (→ `race`), Eyes, Hair, Marks on Person, Marital Relations, Use of Tobacco, Education, Able to Read/Write, Years at School, **Birthplace**, Birthplace of Father |
+| odd, e.g. `101.jpg`: **right half** | `images/` | Birthplace of Mother, **Occupation**, **Time of Conviction**, **Offence**, Term of Imprisonment, **Parish**, **Residence**, Terms Served, **When Received**, Expiration of Sentence, Remarks |
+
+**"Time of Conviction"** is the column with that printed heading. In this
+register it holds a date written by the clerk (e.g. "June 18/1913", often
+dittoed). It is transcribed as written. It is *not* "Term of Imprisonment"
+(the sentence length, e.g. "5 years"), and no date is ever calculated or
+borrowed from When Received or Expiration of Sentence. When Received is
+often blank or dittoed on a page, so it isn't used to count rows.
+
+Each new export's fields sit on a single half, so no export needs
+cross-page pairing. Only the complexion pipeline pairs halves (by number,
+section 3).
+
+## 6. The field cache (`field_cache.json`, `field_tracker.py`)
+
+### What's tracked
+
+One record per source image, keyed by the image's **full resolved path**
+(so two folders can both contain a `100.jpg`), with a **SHA-256 of its
+contents**. Each of ten fields has its own status: `name`, `age`, `race`,
+`occupation`, `time_of_conviction`, `offence`, `parish`, `residence`,
+`birthplace`, `when_received`.
+
+| Status | Meaning |
+|---|---|
+| `pending` | not read yet |
+| `in_progress` | a reading started and didn't finish (treated like pending) |
+| `done` | read, checked, and **saved to this file**. It does *not* mean a person has verified the transcription. |
+| `error` | the last attempt failed; `message` says why (a rejected reading may be kept as `rejected_reading`, for evidence only) |
+| `not_on_page` | the column isn't printed on this half of the ledger, so it's never read and never shown as blank values |
+
+A done field stores one entry per person-row, in page order:
+`{"row", "value", "status": "ok"|"review", "note"}`. Ages and dates are kept
+as the written text. A value can be `""`. With status `ok` that means the
+cell is blank in the register; with status `review` it means illegible.
+Either way the row is accounted for, and review flags and notes are kept
+and carried into every export (yellow cells, Notes column).
+
+### Rules every command follows
+
+- It reads only the fields it was asked for that aren't done. All done →
+  no Claude call. Race being done never blocks age or birthplace, and if age
+  is done the age/birthplace export reads birthplace alone.
+- It marks done only the fields it actually read; other fields are
+  untouched. A failed field can be retried without disturbing done ones.
+- A reading is accepted only if it has rows, they're numbered 1..N in
+  order, and every requested field is present with a valid status.
+  Anything else is an `error`, never an empty success.
+- Before saving a new field, its row count must equal the count of fields
+  already done for that image. If not, nothing is saved, the run stops (or,
+  for the crime pipeline, moves on) and says which counts disagree.
+  **Matching row counts don't prove person-level alignment**: two readings
+  can both find 21 rows and still disagree about where one person's entry
+  ends. It catches split and merged rows, not every misreading.
+- The reading is saved (atomically and flushed to disk) before any
+  workbook or export is written.
+
+### When an image changes
+
+Every run re-hashes the images it looks at. If a file's contents changed
+since its fields were read (a re-photographed scan under the same name), its
+old fields move to that record's `"superseded"` list (kept, never reused),
+every field goes back to `pending`, and the image drops out of the exports
+until it's read again. Workbook rows already written for it are not changed
+automatically. Check them by hand.
+
+### Re-reading a done field on purpose
+
+Set that field's `"status"` to `"pending"` in `field_cache.json` (and for the
+complexion pipeline, also delete the page's `progress_complexion.json`
+entry). Moving or renaming the images folder makes every image look new.
+
+## 7. The per-field exports (`field_export.py`)
+
+`./run_age_birthplace_export.sh` and `./run_conviction_export.sh` work in
+two separate steps:
+
+1. **Extract:** for each selected image, read only the missing fields, check
+   the reading, and save it to the cache.
+2. **Output:** rebuild the whole export workbook from the cache (every image
+   in the folder whose requested fields are all done), ordered by image and
+   then row, saved to a temp file and swapped in.
+
+Because the output is rebuilt from the cache every time:
+
+- a new `--out` path is filled entirely from saved readings, with no Claude
+  calls;
+- if saving the export fails after a successful reading, the next run reuses
+  the reading and just retries the save (the previous export stays intact
+  meanwhile);
+- `--only` runs in any order, retries, and re-runs can't duplicate or
+  reorder rows.
+
+Columns: Image, Row Number, the fields, Status (`review` if any field in
+that row is uncertain, otherwise `ok`), and Notes (`Age: faint; Birthplace:
+torn`). Uncertain cells are yellow. Neither export ever writes to the main
+workbook.
+
+`./run_complexion_export.sh` follows the same rules with its old two-column
+layout, which is unchanged. Rows already in an existing
+`complexion_export.xlsx` for images the cache doesn't know yet are kept as
+they are, and those images are not re-read.
+
+## 8. The new workbook (`./run_new_workbook.sh`)
+
+Builds a fresh workbook so you don't have to keep working in the old one
+(whose rows drifted away from `progress.json`). The old workbook is never
+opened.
+
+- **Columns, left to right:** Name, Age, Race, Occupation, Time of
+  Conviction, Offence, Parish, Residence, Birthplace, When Received, then
+  Status, Notes, Left Image, Right Image, Row.
+- **One row per person:** each left half N is joined to right half N+1.
+  A page is included as soon as one half has been read. When both halves
+  are read, their row counts must agree, or the page is left out until
+  someone looks at it. When only one half is read (or the page has only
+  one scan), its rows come from that half alone: the other half's columns
+  are blank and grey, Status is `incomplete`, and Notes says "right half
+  not read yet (rows not checked against it)" or "no left scan for this
+  page". Two images with the same page number (e.g. `91.jpg` and
+  `91_copy.jpg`) are never guessed between.
+- **Uses saved readings only by default (no Claude calls).** Fields not read
+  yet are left blank, grey, and listed in Notes ("not read yet: Age, …"),
+  with Status `incomplete`, so a missing value never looks like a blank in
+  the register. Uncertain cells are yellow, as in the exports.
+- **A second sheet, "Pages",** lists every page and why it was or wasn't
+  included (not read yet, counts disagree, no partner image, …).
+- `--read-missing` first reads whichever of the ten fields aren't saved yet
+  (each half's missing fields in one call per image, same checks and error
+  policy as the exports), then builds. `--only` / `--limit` choose what to
+  read. `--out NAME.xlsx` picks the file; rebuild as often as you like.
+
+Name, Race, Offence, Parish and Residence can be read here with the same
+rules as the original prompts (e.g. offences without "(2nd)" counters), so a
+new workbook never depends on the old one. The original crime and complexion
+prompts are unchanged.
+
+## 9. The web interface (`./run_web.sh`)
+
+Opens `http://127.0.0.1:8765` in your browser. Tabs:
+
+- **Overview:** the pipeline as four steps (scans → read with Claude →
+  field cache → outputs) with live counts, progress per field, and a
+  "Needs you" list (errors, interrupted or conflicting workbook writes,
+  pages whose halves disagree) in plain language.
+- **Pages:** every ledger page as a row and every field as a colored square
+  (green saved, amber saved with a cell to check, red error, grey not read,
+  hatched no image), plus whether the old workbook was written. Click a
+  square to see exactly what was read, row by row, with notes.
+- **Run:** three steps.
+  1. **Columns to read:** a checkbox per column, grouped by half (left
+     pages: Name, Age, Race, Birthplace; right pages: the rest), each with
+     how many pages already have it saved. Quick picks: All, Not finished,
+     Clear.
+  2. **Scans:** one box per ledger page (`90 + 91`). Click to pick,
+     shift-click to pick a whole stretch, or use Choose in Finder…, a
+     number range, All, or Not finished. A dot shows whether the ticked
+     columns are read on that page (green all, amber some, grey none).
+  3. **Run:** says exactly what will be read and how many scans that is,
+     then the button. It runs `./run_new_workbook.sh --read-missing --fields
+     ... --images ...`: only the ticked columns on the picked scans, never
+     a column that's already saved, left pages first, then right pages,
+     each in number order. Afterwards the new workbook is rebuilt from
+     everything saved (the old convict workbook is never touched).
+
+  The older commands (old-workbook pipelines, separate exports, build from
+  saved readings only) are under "Other commands" at the bottom, as before.
+  The output shows live; Stop works like Ctrl+C.
+- **Cards:** the single-page convict cards (section 15): tiles, a box per
+  card scan to pick, Read / Rebuild workbook only, live output, and a grid
+  of every card and field (click a square for what was read).
+- **Migrate:** the migration preview as tiles and a list; Apply asks you to
+  confirm that the workbook is saved.
+- **How it works:** the steps, where each field sits on the page, and what
+  the colors mean.
+
+It changes nothing about the process: buttons run the same launchers,
+against the same config files, one at a time. The crime pipeline's "left in
+progress, continue anyway?" question is never answered for you. The page
+lists the interrupted images and requires you to tick a confirmation. The
+page is only reachable from this computer (it listens on 127.0.0.1, refuses
+other host names, and every request needs a random token embedded in the
+page). Status reflects the files as of the last command; changed scans are
+detected when a command runs.
+
+## 10. Migrating to the field cache
+
+The old progress files record whether a page was *written*, mostly as row
+ranges and counts with no values, so they can't be turned into readings
+directly. `./run_tracking_migration.sh` carries over only results that can
+be tied to a specific image:
+
+| Field(s) | Taken from | Only when |
+|---|---|---|
+| offence, parish, residence | the main workbook's Crime / Parish / Home Address cells (review flags from Status Notes, minus the complexion pipeline's notes) | `progress.json` says done, the image file exists, and its File Name rows are one block with exactly the recorded count |
+| race | `complexion_export.xlsx` (highlighted → `review`) | the image file exists and its rows are one contiguous block |
+| race | `"extracted"` readings left in `progress_complexion.json` | the image file exists, and the export doesn't disagree |
+
+It never uses the workbook's Race column, because those rows can't be tied
+to images reliably. It never maps a field an old workflow didn't handle
+(age, birthplace, occupation, time of conviction, when received, and name
+stay pending). Everything it can't carry over is listed with the missing
+evidence. Nothing is re-read automatically for workbook pages already
+marked done, and nothing is appended twice.
+
+Procedure:
+
+1. Save the workbook in Excel (the migration reads the file on disk).
+2. `./run_tracking_migration.sh`: preview only, writes nothing.
+3. Read the "needs reconciliation" list. Fix what you want to (e.g. File
+   Name for hand-entered rows) and preview again.
+4. `./run_tracking_migration.sh --apply`: writes `field_cache.json`, backing
+   up any existing one to `backups/` first. Fields already done in the cache
+   are never overwritten.
+
+It only *reads* `progress.json`, `progress_complexion.json`, the workbook, and
+the exports, so they stay exactly as they were. To undo, delete (or restore
+from `backups/`) `field_cache.json`.
+
+## 11. Recovery at a glance
+
+| What happened | What the next run does |
+|---|---|
+| Usage limit mid-run | stops; fields being read go back to `pending`; re-run the same command later |
+| Crash or Ctrl+C while reading | that image's fields stay `in_progress` and are read again |
+| Crash after the reading was saved, before the workbook write (crime) | y/N prompt; after you check the sheet, the page is written from the cache, no new reading |
+| Crash part-way through Race writes (complexion) | finishes the page from the saved reading; agreeing cells kept |
+| Export save failed | rebuilds the export from the cache; no new reading |
+| A field's reading was malformed or the CLI failed | that field is `error`; other fields of the image are untouched; it's retried next run |
+| Row counts disagree between fields of one image | nothing saved for the new field; stop and check the page |
+| Scan replaced under the same name | old readings set aside; image re-read |
+
+---
+
+## 12. File map
 
 ```
 histpun reader/
   run_batch.sh                    one command: crime/parish/address pipeline
   run_complexion_batch.sh         one command: complexion pipeline
   run_complexion_export.sh        complexion readings to complexion_export.xlsx (no workbook)
-  progress.json                   crime pipeline's memory (per-image status + row ranges)
-  progress_complexion.json        complexion pipeline's memory
+  run_age_birthplace_export.sh    age/birthplace to age_birthplace_export.xlsx (no workbook)
+  run_conviction_export.sh        occupation/time of conviction/when received to conviction_export.xlsx
+  run_tracking_migration.sh       preview (or --apply) the move to field_cache.json
+  run_new_workbook.sh             build a NEW workbook from saved readings (convict_records_new.xlsx)
+  run_web.sh                      the local web interface
+  run_cards.sh                    single-page cards: read (--read-missing) and build card_records.xlsx
+  card_cache.json                 what has been READ from each card (not in git)
+  web/                            the web page (index.html, app.css, app.js; no outside libraries)
+  field_cache.json                what has been READ, per image and per field (not in git)
+  progress.json                   crime pipeline: what's been WRITTEN to the workbook (+ row ranges)
+  progress_complexion.json        complexion pipeline: what's been WRITTEN to the workbook
   backups/                        timestamped workbook backups, made before every run
   scripts/
     process_reports.py            entry point: crime pipeline (append pages)
     process_complexion.py         entry point: complexion pipeline (+ its alignment/recovery rules)
     export_complexion.py          entry point: standalone Image/Complexion export
+    export_age_birthplace.py      entry point: Age/Birthplace export
+    export_conviction.py          entry point: Occupation/Time of Conviction/When Received export
+    migrate_tracking.py           entry point: one-time migration into the field cache (preview / --apply)
+    build_workbook.py             entry point: the new workbook
+    read_cards.py                 entry point: single-page cards (read + build card_records.xlsx)
+    card_workbook.py              the card workbook's columns, Birth Year estimate, and writer
+    web_app.py                    entry point: local web server for the interface
+    field_tracker.py              the per-image, per-field cache: identity, statuses, alignment, validation
+    field_export.py               engine for the per-field exports and the new workbook; atomic saves
     claude_cli.py                 image downscaling + the streaming `claude -p` call
     prompts.py                    the two schemas and prompts
     excel_sheet.py                worksheet helpers; xlwings loaded only when opening a workbook
     common.py                     config, stdout, image selection, progress files, backups
     config.json                   paths for the crime pipeline
     config_complexion.json        paths for the complexion pipeline
+    config_cards.json             card scans folder (../cards) and card_cache.json
     .resize_cache/                downscaled images, cached across runs
   tests/                          regression tests (fake worksheet + fake CLI; no Excel, no Claude)
   .venv/                          isolated Python environment (xlwings, openpyxl, Pillow)
 ```
 
-## 6. Tests
+## 13. Tests
 
 ```
 .venv/bin/python -m unittest discover -s tests
@@ -352,4 +651,80 @@ files, or use any Claude usage. They take about 10 seconds.
 | `test_complexion.py` | alignment checks, conflicts, cached readings, crash recovery |
 | `test_cli_stream.py` | the whole-call deadline, stderr draining, child cleanup, Ctrl+C |
 | `test_orchestration.py` | the crime and export loops: error handling, write → save → done order |
-| `test_boundaries.py` | no xlwings or stdout changes at import, no script importing a script, `--help` on all three launchers |
+| `test_boundaries.py` | no xlwings or stdout changes at import, no script importing a script, `--help` on every launcher |
+| `test_field_tracking.py` | the new exports: partial/complete reuse, zero-call runs, new `--out` and failed saves from the cache, changed and duplicate-named images, row-count disagreements, malformed readings |
+| `test_tracking_integration.py` | crime, complexion, and complexion export on the cache: reuse, interrupted writes, conflicts, malformed readings, legacy export rows |
+| `test_migration.py` | migration planning and `--apply` on fixture files; legacy files left byte-identical |
+| `test_cards.py` | the card layout in the tracker, the card prompt, skipping card backs, one-row rule, reuse, columns, Birth Year, grey/yellow cells, the Cards tab's API and commands |
+| `test_new_workbook_and_web.py` | new-workbook pairing, columns, grey/yellow cells, no-Claude default, `--read-missing`; the web app's token/host checks, command validation, configs passed through, live output, Stop, the y/N confirmation |
+
+## 14. Histpun Checker (separate companion tool)
+
+`./run_checker.sh` audits a transcription spreadsheet against the scans and
+colors cells BLUE / YELLOW / RED in a copy, with an audit report. It reuses
+`claude_cli.py`, `common.py` and the image hashing from `field_tracker.py`,
+but none of the Reader's readings, caches, progress files, row mappings or
+prompts. Its cache is `checker_cache/`. Its web page, `./run_checker_web.sh`
+(http://127.0.0.1:8766), works like this one, with a Login tab for checking
+or fixing the `claude` sign-in. It skips cells that are already blue, and
+blank cells. See `CHECKER.md`.
+
+`claude_cli.py` gained optional arguments for it (`model`, `effort`, extra
+folders, and `call_claude_structured()` for multi-image prompts). With the
+defaults the Reader's command is exactly as before.
+
+## 15. Single-page convict cards (`./run_cards.sh`, Cards tab)
+
+A second kind of record: the printed "LOUISIANA STATE PENITENTIARY" card,
+**one prisoner per card, one scan per card** (no halves, no pairing). Cards
+are kept apart from the ledger: scans in `Histpun/cards/`, readings in
+`card_cache.json`, output in `card_records.xlsx`. The ledger's field cache,
+the old workbook and the new workbook are never opened.
+
+The same rules as the ledger apply (section 6): only fields not saved yet
+are read, all of one card's missing fields in one Claude call; a reading is
+checked and saved before any output; a replaced scan is set aside and read
+again; a failed card is skipped, two failures in a row stop the run; a usage
+limit stops cleanly. Two extra checks:
+
+- **Is it a card front?** Every reading first says whether the scan is the
+  front of a card. Some scans are a card's **back**: mostly blank, maybe a
+  few handwritten dates or "Reported", with the front's print showing through
+  mirrored. Those (and anything else that isn't a card front) are marked
+  `skipped` in `card_cache.json` with Claude's reason, left out of the
+  workbook (the "Cards" sheet says `skipped: ...`), and **never sent again**.
+  That one look costs one call. A skipped scan doesn't count toward "two
+  failures in a row". If one was skipped by mistake, set its fields'
+  `"status"` back to `"pending"` and read it again.
+- **A front must come back as exactly one row** (one person), or nothing is
+  saved.
+
+| Column | Taken from on the card |
+|---|---|
+| Name | the Name line at the top right (not the race abbreviation after it; an alias is added as "alias ...") |
+| Age | Age |
+| Birth Year (Estimated) | **not read**: Imprisonment Year minus Age, only when both are plain numbers; yellow if either is uncertain |
+| Birthplace | Nativity (not Birthplace of Father/Mother) |
+| Race | Race (not Complexion) |
+| Imprisonment Day / Month / Year | Date Received only (day as digits, month as its full name, year as four digits) -- never Date of Conviction or an Expiration date |
+| Sex | **not printed**: judged from the card (given name, any "Female"/women's note); `review` when unclear |
+| Parish | Parish |
+| Home Address | Home Address (not Address of Relative or Friend) |
+| Crime | Crime, without "(2nd)"-style counters |
+| Sentence | Term |
+| Discharge Year | the year of the discharge note (e.g. "Discharged October 18 1933"); blank if there's none. Never an Expiration date. A pardon, parole, death, escape or transfer is given with `review` and a note |
+| Occupation | often unlabeled, typed at the foot of the Description and Marks box |
+
+Then Status (`ok` / `review` / `incomplete`), Notes, and **Image** (the scan's
+file name, e.g. `21399.jpg`, as in the other workbooks). A "Cards" sheet
+lists every scan and why it is or isn't included (not read yet, error,
+skipped). Event Place isn't a column.
+
+```
+./run_cards.sh                              # build from saved readings (no Claude)
+./run_cards.sh --read-missing               # read every card not fully read, then build
+./run_cards.sh --read-missing --images 1.jpg,2.jpg
+```
+
+To re-read one field of a card, set its `"status"` to `"pending"` in
+`card_cache.json`.

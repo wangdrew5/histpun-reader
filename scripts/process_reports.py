@@ -19,6 +19,7 @@ from claude_cli import call_claude_vision
 from common import (
     add_selection_args,
     configure_stdout,
+    field_cache_path,
     list_images,
     load_config,
     load_progress,
@@ -34,9 +35,26 @@ from excel_sheet import (
     require_headers,
     set_cell,
 )
+from field_tracker import (
+    AlignmentMismatch,
+    ERROR,
+    IN_PROGRESS,
+    MalformedReading,
+    PENDING,
+    TrackerError,
+    from_crime_rows,
+    get_record,
+    load_tracker,
+    mark,
+    needed_fields,
+    save_tracker,
+    store_fields,
+    to_crime_rows,
+)
 from prompts import EXTRACTION_SCHEMA, PROMPT_TEMPLATE
 
 REQUIRED_HEADERS = ["Crime", "Parish", "Home Address", "Status Notes", "File Name"]
+CRIME_FIELDS = ["offence", "parish", "residence"]  # Crime, Parish, Home Address
 
 
 def write_page(sheet, header_map: dict, start_row: int, rows: list, image_name: str) -> int:
@@ -108,10 +126,52 @@ def write_and_save(sheet, book, header_map, start_row, rows, name, progress, pro
         sys.exit(1)
 
 
-def process_images(todo, sheet, book, header_map, start_row, progress, progress_path, extract) -> dict:
+def get_page_rows(img_path, tracker, tracker_path, extract, on_row) -> dict:
+    """Offence/parish/residence rows for one page: from the field cache when
+    all three are done, otherwise read from the image and saved to the cache
+    BEFORE anything is written to the workbook. Fields already done are never
+    overwritten by a new reading. Returns {"kind": "ok", "rows", "reused"} or
+    a rate_limit/error result."""
+    try:
+        rec, note = get_record(tracker, img_path, "right")
+    except TrackerError as exc:
+        return {"kind": "error", "message": str(exc)}
+    if note:
+        print(f"    NOTE: {note}")
+    wanted = needed_fields(rec, CRIME_FIELDS)
+    if not wanted:
+        return {"kind": "ok", "rows": to_crime_rows(rec), "reused": True}
+
+    mark(rec, wanted, IN_PROGRESS)
+    save_tracker(tracker_path, tracker)
+    result = extract(img_path, on_row)
+    if result["kind"] == "rate_limit":
+        mark(rec, wanted, PENDING)
+        save_tracker(tracker_path, tracker)
+        return result
+    try:
+        if result["kind"] == "error":
+            raise MalformedReading(result["message"])
+        values = from_crime_rows(result["rows"])
+        store_fields(rec, {f: values[f] for f in wanted}, source=f"crime pipeline {now_iso()}")
+    except AlignmentMismatch as exc:
+        mark(rec, wanted, ERROR, str(exc), rejected=result.get("rows"))
+        save_tracker(tracker_path, tracker)
+        return {"kind": "error", "message": str(exc)}
+    except MalformedReading as exc:
+        mark(rec, wanted, ERROR, str(exc)[:2000])
+        save_tracker(tracker_path, tracker)
+        return {"kind": "error", "message": str(exc)}
+    save_tracker(tracker_path, tracker)
+    return {"kind": "ok", "rows": to_crime_rows(rec), "reused": False}
+
+
+def process_images(todo, sheet, book, header_map, start_row, progress, progress_path, extract,
+                   tracker, tracker_path) -> dict:
     """The per-image loop. extract(img_path, on_row) returns a
-    call_claude_vision()-style result dict. Returns {"processed", "flagged",
-    "stopped"}."""
+    call_claude_vision()-style result dict. progress.json records what has
+    been WRITTEN to the workbook; the field cache records what has been READ.
+    Returns {"processed", "flagged", "stopped"}."""
     current_row = start_row
     processed = 0
     flagged_total = 0
@@ -125,7 +185,7 @@ def process_images(todo, sheet, book, header_map, start_row, progress, progress_
         def on_row(n, _img=name):
             print(f"    reading row {n} of {_img} ...")
 
-        result = extract(img_path, on_row)
+        result = get_page_rows(img_path, tracker, tracker_path, extract, on_row)
 
         if result["kind"] == "rate_limit":
             record_rate_limit(progress, progress_path, name, result["message"], processed)
@@ -133,13 +193,15 @@ def process_images(todo, sheet, book, header_map, start_row, progress, progress_
 
         if result["kind"] == "error":
             # Unlike the complexion pipeline, one bad page doesn't stop the run.
-            print("ERROR -- flagged for manual review, continuing to next image.")
+            print(f"ERROR -- flagged for manual review, continuing to next image. ({result['message'][:300]})")
             progress[name] = {"status": "error", "message": result["message"], "timestamp": now_iso()}
             save_progress(progress_path, progress)
             processed += 1
             continue
 
         rows = result["rows"]
+        if result["reused"]:
+            print(f"    using the saved reading from the field cache ({len(rows)} rows) -- not re-reading the image")
         stop_if_destination_occupied(sheet, header_map, current_row, rows, name, progress, progress_path)
         flagged_total += write_and_save(sheet, book, header_map, current_row, rows, name, progress, progress_path)
 
@@ -180,11 +242,16 @@ def main():
 
     progress = load_progress(progress_path)
     confirm_unfinished(progress)
+    tracker_path = field_cache_path(config)
+    try:
+        tracker = load_tracker(tracker_path)
+    except TrackerError as exc:
+        sys.exit(f"STOPPED: {exc}")
 
     def is_done(p):
         return progress.get(p.name, {}).get("status") == "done"
 
-    images = list_images(images_folder)
+    images = list_images(images_folder, "right")   # crime fields are on the right (odd) pages
     todo = select_images(images, is_done, args.only, args.limit, images_folder,
                          f"'{{name}}' is already marked 'done' in {progress_path}. "
                          f"To force a redo, remove its entry from that file first.")
@@ -209,7 +276,8 @@ def main():
     def extract(img_path, on_row):
         return call_claude_vision(img_path, images_folder, EXTRACTION_SCHEMA, PROMPT_TEMPLATE, on_row=on_row)
 
-    summary = process_images(todo, sheet, book, header_map, start_row, progress, progress_path, extract)
+    summary = process_images(todo, sheet, book, header_map, start_row, progress, progress_path, extract,
+                             tracker, tracker_path)
     if summary["stopped"]:
         return
 

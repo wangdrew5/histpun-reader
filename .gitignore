@@ -3,6 +3,8 @@
 backups/
 progress.json
 progress_complexion.json
+field_cache.json
+card_cache.json
 *.tmp
 
 # Local environment and caches
@@ -13,3 +15,8 @@ scripts/.resize_cache/
 # OS / Excel clutter
 .DS_Store
 ~$*
+
+# Histpun Checker caches and annotated copies (research data)
+checker_cache/
+checker_output/
+checker_uploads/

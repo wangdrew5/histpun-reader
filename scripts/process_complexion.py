@@ -36,6 +36,7 @@ from common import (
     add_selection_args,
     configure_stdout,
     extract_number,
+    field_cache_path,
     list_images,
     load_config,
     load_progress,
@@ -51,6 +52,22 @@ from excel_sheet import (
     read_block,
     require_headers,
     set_cell,
+)
+from field_tracker import (
+    AlignmentMismatch,
+    ERROR,
+    IN_PROGRESS,
+    MalformedReading,
+    PENDING,
+    TrackerError,
+    from_complexion_rows,
+    get_record,
+    is_done,
+    load_tracker,
+    mark,
+    save_tracker,
+    store_fields,
+    to_complexion_rows,
 )
 from prompts import COMPLEXION_PROMPT_TEMPLATE, COMPLEXION_SCHEMA
 
@@ -235,33 +252,46 @@ def check_alignment(sheet, header_map, target, name, progress, progress_path, ro
         return False
 
 
-def read_page(img_path, target, extract, progress, progress_path, processed):
-    """Sends the image to Claude. Returns its rows, or None after recording
-    why the run has to stop (usage limit or error)."""
+def read_page(img_path, target, extract, progress, progress_path, processed, rec, tracker, tracker_path):
+    """Sends the image to Claude and validates the reading. Returns its rows,
+    or None after recording why the run has to stop (usage limit, error, or
+    a malformed reading). The reading is not saved to the field cache here:
+    that happens once it also matches the partner page's row count."""
     name = img_path.name
     progress[name] = {"status": "in_progress", "started": now_iso(), "paired_with": target["filename"]}
     save_progress(progress_path, progress)
+    mark(rec, ["race"], IN_PROGRESS)
+    save_tracker(tracker_path, tracker)
 
     def on_row(n, _img=name):
         print(f"    reading row {n} of {_img} ...")
 
     result = extract(img_path, on_row)
     if result["kind"] == "rate_limit":
+        mark(rec, ["race"], PENDING)
+        save_tracker(tracker_path, tracker)
         record_rate_limit(progress, progress_path, name, result["message"], processed)
         return None
-    if result["kind"] == "error":
-        print(f"ERROR: {result['message'][:500]}")
+    try:
+        if result["kind"] == "error":
+            raise MalformedReading(result["message"])
+        from_complexion_rows(result["rows"])
+    except MalformedReading as exc:
+        message = str(exc)
+        print(f"ERROR: {message[:500]}")
         print("Stopping the run here (rather than guessing the next pairing) so you can "
               "investigate this image before continuing.")
-        progress[name] = {"status": "error", "message": result["message"], "timestamp": now_iso()}
+        mark(rec, ["race"], ERROR, message[:2000])
+        save_tracker(tracker_path, tracker)
+        progress[name] = {"status": "error", "message": message, "timestamp": now_iso()}
         save_progress(progress_path, progress)
         return None
     return result["rows"]
 
 
-def check_row_count(rows, target, name, progress, progress_path) -> bool:
-    """A miscount is recorded without caching the reading: re-reading the
-    image is how it gets fixed."""
+def check_row_count(rows, target, name, progress, progress_path, from_field_cache=False) -> bool:
+    """A fresh miscount is recorded without caching the reading: re-reading
+    the image is how it gets fixed."""
     expected = target["rows_written"]
     if len(rows) == expected:
         return True
@@ -270,6 +300,9 @@ def check_row_count(rows, target, name, progress, progress_path) -> bool:
           f"'{target['filename']}' had {expected} row(s) (Excel rows {start_row}-{end_row}).")
     print("Not writing anything for this image. Stopping so you can check whether this is "
           "the right image / right order before continuing.")
+    if from_field_cache:
+        print(f"(That reading came from the field cache. If it's the wrong one, set {name}'s "
+              f"\"race\" status to \"pending\" in the field cache to have it re-read.)")
     progress[name] = {
         "status": "error",
         "message": f"row count mismatch: got {len(rows)}, expected {expected} "
@@ -357,33 +390,77 @@ def mark_done(plan, rows, flagged, target, name, progress, progress_path):
           f"{flagged} flagged for review)")
 
 
-def process_page(img_path, target, sheet, book, header_map, progress, progress_path, extract, processed):
+def saved_reading(rec, prev, target):
+    """(rows, where-from) for a reading that needn't be repeated: the field
+    cache first (tied to this exact image file), then the copy an older run
+    left in progress_complexion.json for the same partner. (None, None) if
+    there is neither."""
+    if is_done(rec, "race"):
+        return to_complexion_rows(rec), "field cache"
+    rows = cached_reading(prev, target)
+    if rows is not None:
+        return rows, "previous run"
+    return None, None
+
+
+def save_to_field_cache(rows, rec, tracker, tracker_path, name, progress, progress_path) -> bool:
+    try:
+        store_fields(rec, from_complexion_rows(rows), source=f"complexion pipeline {now_iso()}")
+    except AlignmentMismatch as exc:
+        print(f"STOPPED: {exc}")
+        mark(rec, ["race"], ERROR, str(exc), rejected=rows)
+        save_tracker(tracker_path, tracker)
+        progress[name] = {"status": "error", "message": str(exc), "timestamp": now_iso()}
+        save_progress(progress_path, progress)
+        return False
+    save_tracker(tracker_path, tracker)
+    return True
+
+
+def process_page(img_path, target, sheet, book, header_map, progress, progress_path, extract, processed,
+                 tracker, tracker_path):
     """One complexion page. Returns the number of rows flagged for review, or
     None if the run has to stop (the reason is already printed and saved)."""
     name = img_path.name
     start_row, end_row = target["excel_rows"]
     prev = progress.get(name, {})
-    cached = cached_reading(prev, target)
+    try:
+        rec, note = get_record(tracker, img_path, "left")
+    except TrackerError as exc:
+        print(f"STOPPED: {exc}")
+        progress[name] = {"status": "error", "message": str(exc), "timestamp": now_iso()}
+        save_progress(progress_path, progress)
+        return None
+    if note:
+        print(f"    NOTE: {note}")
+    cached, source = saved_reading(rec, prev, target)
 
     # 1. Rows still where progress.json says? Checked before extracting, so a
     #    misaligned page costs no usage.
     if not check_alignment(sheet, header_map, target, name, progress, progress_path, cached):
         return None
 
-    # 2. Read the image, or reuse the reading an earlier run saved.
-    if cached is not None:
-        rows = cached
-        print(f"    using the reading saved by a previous run ({len(rows)} rows) -- not re-reading the image")
-    else:
-        rows = read_page(img_path, target, extract, progress, progress_path, processed)
+    # 2. Read the image, or reuse a saved reading.
+    fresh = cached is None
+    if fresh:
+        rows = read_page(img_path, target, extract, progress, progress_path, processed, rec, tracker, tracker_path)
         if rows is None:
             return None
+    else:
+        rows = cached
+        print(f"    using the reading saved by the {source} ({len(rows)} rows) -- not re-reading the image")
 
     # 3. Same number of people as the partner page.
-    if not check_row_count(rows, target, name, progress, progress_path):
+    if not check_row_count(rows, target, name, progress, progress_path, from_field_cache=source == "field cache"):
+        if fresh:
+            mark(rec, ["race"], ERROR, progress[name]["message"], rejected=rows)
+            save_tracker(tracker_path, tracker)
         return None
 
-    # 4. Save the reading before touching any cell.
+    # 4. Save the reading before touching any cell: to the field cache (a new
+    #    reading only), and to this page's progress entry.
+    if fresh and not save_to_field_cache(rows, rec, tracker, tracker_path, name, progress, progress_path):
+        return None
     save_reading(rows, target, name, prev, progress, progress_path)
 
     # 5. Alignment again: the workbook is live and extraction takes minutes.
@@ -406,10 +483,13 @@ def process_page(img_path, target, sheet, book, header_map, progress, progress_p
     return flagged
 
 
-def process_images(todo, sheet, book, header_map, crime_by_number, progress, progress_path, extract) -> dict:
+def process_images(todo, sheet, book, header_map, crime_by_number, progress, progress_path, extract,
+                   tracker, tracker_path) -> dict:
     """The per-image loop. extract(img_path, on_row) returns a
     call_claude_vision()-style result dict. Unlike the crime pipeline, any
-    problem stops the whole run. Returns {"processed", "flagged", "stopped"}."""
+    problem stops the whole run. progress_complexion.json records what has
+    been WRITTEN to the workbook; the field cache records what has been READ.
+    Returns {"processed", "flagged", "stopped"}."""
     processed = 0
     flagged_total = 0
     for img_path in todo:
@@ -420,7 +500,7 @@ def process_images(todo, sheet, book, header_map, crime_by_number, progress, pro
         print(f"[{processed + 1}/{len(todo)}] {img_path.name} -> pairing with '{target['filename']}' "
               f"(rows {start_row}-{end_row}, expecting {target['rows_written']}) ...")
         flagged = process_page(img_path, target, sheet, book, header_map,
-                               progress, progress_path, extract, processed)
+                               progress, progress_path, extract, processed, tracker, tracker_path)
         if flagged is None:
             return {"processed": processed, "flagged": flagged_total, "stopped": True}
         flagged_total += flagged
@@ -462,6 +542,11 @@ def main():
 
     crime_by_number = crime_pages_by_number(load_progress(crime_progress_path))
     progress = load_progress(progress_path)
+    tracker_path = field_cache_path(config)
+    try:
+        tracker = load_tracker(tracker_path)
+    except TrackerError as exc:
+        sys.exit(f"STOPPED: {exc}")
 
     resuming = [f for f, v in progress.items()
                 if isinstance(v, dict) and v.get("status") in ("in_progress", "conflict", "misaligned")]
@@ -470,7 +555,7 @@ def main():
         for f in resuming:
             print(f"  - {f} ({progress[f]['status']})")
 
-    images = list_images(images_folder)
+    images = list_images(images_folder, "left")   # complexion is on the left (even) pages
     todo = select_images(images, lambda p: progress.get(p.name, {}).get("status") == "done",
                          args.only, args.limit, images_folder,
                          f"'{{name}}' is already marked 'done' in {progress_path}. "
@@ -491,7 +576,7 @@ def main():
                                   COMPLEXION_PROMPT_TEMPLATE, on_row=on_row)
 
     summary = process_images(todo, sheet, book, header_map, crime_by_number,
-                             progress, progress_path, extract)
+                             progress, progress_path, extract, tracker, tracker_path)
     if summary["stopped"]:
         return
 

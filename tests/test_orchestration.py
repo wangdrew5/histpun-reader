@@ -2,6 +2,7 @@
 extractors: their deliberately different error handling, and the
 write -> save -> mark-done order."""
 import io
+import json
 import sys
 import tempfile
 import unittest
@@ -14,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import export_complexion  # noqa: E402
 from common import load_progress  # noqa: E402
+from field_tracker import load_tracker  # noqa: E402
 from fake_sheet import FakeBook, FakeSheet  # noqa: E402
 from process_reports import process_images  # noqa: E402
 
@@ -43,14 +45,21 @@ class CrimeLoopTest(unittest.TestCase):
         self.sheet = FakeSheet(HEADERS, [{"Name": "existing", "File Name": "1.jpg"}])
         self.book = FakeBook()
         self.progress = {}
+        self.images = Path(self.tmp.name) / "images"
+        self.images.mkdir()
+        for n in ("3.jpg", "5.jpg"):
+            (self.images / n).write_bytes(n.encode())
+        self.tracker_path = Path(self.tmp.name) / "field_cache.json"
+        self.tracker = load_tracker(self.tracker_path)
 
     def tearDown(self):
         self.tmp.cleanup()
 
     def run_loop(self, names, extract, start_row=3):
         with redirect_stdout(io.StringIO()):
-            return process_images([Path(n) for n in names], self.sheet, self.book, self.sheet.header_map,
-                                  start_row, self.progress, self.progress_path, extract)
+            return process_images([self.images / n for n in names], self.sheet, self.book, self.sheet.header_map,
+                                  start_row, self.progress, self.progress_path, extract,
+                                  self.tracker, self.tracker_path)
 
     def test_extraction_error_moves_on_to_next_image(self):
         extract = scripted([{"kind": "error", "message": "bad scan"},
@@ -103,7 +112,9 @@ class ExportLoopTest(unittest.TestCase):
         for n in range(2, 12, 2):
             (self.images / f"{n}.jpg").write_bytes(b"")
         self.config = tmp / "config.json"
-        self.config.write_text('{"images_folder": "%s"}' % self.images)
+        self.tracker_path = tmp / "field_cache.json"
+        self.config.write_text(json.dumps({"images_folder": str(self.images),
+                                           "field_cache_file": str(self.tracker_path)}))
         self.out = tmp / "export.xlsx"
 
     def tearDown(self):
@@ -124,7 +135,7 @@ class ExportLoopTest(unittest.TestCase):
         return [r[0] for r in ws.iter_rows(min_row=2, max_col=1, values_only=True)]
 
     def test_stops_after_two_consecutive_errors(self):
-        ok = {"kind": "ok", "rows": [{"complexion": "Black", "status": "ok"}]}
+        ok = {"kind": "ok", "rows": [{"row_number": 1, "complexion": "Black", "status": "ok"}]}
         err = {"kind": "error", "message": "nope"}
         calls = self.run_export([err, ok, err, err, ok])
         self.assertEqual(calls, ["2.jpg", "4.jpg", "6.jpg", "8.jpg"])

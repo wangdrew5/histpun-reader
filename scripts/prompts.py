@@ -102,3 +102,260 @@ Critical rules:
 - Never guess a value you cannot actually read. If illegible, leave complexion as an empty string and set status "review".
 - Include every row on the page, even ones partially cut off at the top or bottom edge.
 """
+
+
+# Per-field extraction for the standalone exports (export_age_birthplace.py,
+# export_conviction.py). Headings are the exact printed column headings,
+# checked against the scans: Age and Birthplace are on the LEFT half (with
+# Name and Complexion); Occupation, Time of Conviction and When Received are
+# on the RIGHT half (with Offence, Parish and Residence).
+FIELD_SPECS = {
+    "name": {
+        "heading": "Name",
+        "guide": "the prisoner's name in the \"Name\" column, exactly as written (usually surname first, e.g. "
+                 "\"Jackson, Charlie\"). If an alias (\"alias ...\") is written in the same ruled row, keep it "
+                 "in the value after the name.",
+    },
+    "race": {
+        "heading": "Complexion",
+        "guide": "the \"Complexion\" column (sometimes labeled \"Color\"), exactly as written (e.g. \"Griff\", "
+                 "\"Blk\", \"Yellow\", \"Fair\"; a small qualifier written above it such as \"Dk.\" or \"Lt.\" "
+                 "belongs in the value, e.g. \"Dk. Griff\"). Do not paraphrase or standardize the wording.",
+    },
+    "offence": {
+        "heading": "Offence",
+        "guide": "just the offence itself, from the \"Offence\" column. Leave out repeat-offence counters such "
+                 "as \"(2nd)\", \"(3)\" or a trailing \"2\" -- write \"Burglary and Larceny\", not "
+                 "\"Burglary(2) and Larceny(1)\". Keep everything else as written, e.g. \"Larceny of property "
+                 "Value $25.00\".",
+    },
+    "parish": {
+        "heading": "Parish",
+        "guide": "the \"Parish\" column, exactly as written (e.g. \"E. B. Rouge\", \"Orleans\").",
+    },
+    "residence": {
+        "heading": "Residence",
+        "guide": "the \"Residence\" column, exactly as written (e.g. \"Hamburg, La.\").",
+    },
+    "age": {
+        "heading": "Age",
+        "guide": "the prisoner's age, in the narrow \"Age\" column just right of Name. Copy it exactly as "
+                 "written (e.g. \"29\", \"5 1/2\"). Do not calculate or estimate anything.",
+    },
+    "birthplace": {
+        "heading": "Birthplace",
+        "guide": "the prisoner's OWN birthplace, in the column headed \"Birthplace\" -- not \"Birthplace of "
+                 "Father\" (the column to its right) and not \"Birthplace of Mother\". Copy the wording and "
+                 "abbreviations exactly (e.g. \"La.\", \"Miss.\", \"Germany\").",
+    },
+    "occupation": {
+        "heading": "Occupation",
+        "guide": "the \"Occupation\" column, exactly as written (e.g. \"Laborer\", \"Farmer\").",
+    },
+    "time_of_conviction": {
+        "heading": "Time of Conviction",
+        "guide": "the column whose printed heading is \"TIME OF CONVICTION\". In this register it holds a "
+                 "date as written by the clerk (e.g. \"June 18/1913\"). Copy it exactly. Do NOT use \"Term of "
+                 "Imprisonment\" (the sentence length), \"When Received\", or \"Expiration of Sentence\", and "
+                 "never work a date out from other columns.",
+    },
+    "when_received": {
+        "heading": "When Received",
+        "guide": "the \"When Received\" column (the date the prisoner was received), exactly as written. "
+                 "Do not confuse it with \"Expiration of Sentence\" just to its right.",
+    },
+}
+
+FIELD_HALF_HINTS = {
+    "left": "This is the LEFT half of an opened register (columns Registered No., Name, Age, Height, Weight, "
+            "Complexion, ..., Birthplace, Birthplace of Father). The edge of the facing page may be visible; "
+            "ignore it. To count people, use the Registered No. / Name / Age columns, which have one entry "
+            "per person and never wrap.",
+    "right": "This is the RIGHT half of an opened register (columns Birthplace of Mother, Occupation, Time of "
+             "Conviction, Offence, Term of Imprisonment, Parish, Residence, Terms Served, When Received, "
+             "Expiration of Sentence, Remarks). The edge of the facing page may be visible; ignore it. To "
+             "count people, use the ruled lines together with Term of Imprisonment / Expiration of Sentence, "
+             "which are filled for every person; When Received is sometimes left blank or dittoed.",
+}
+
+
+def build_field_schema(fields) -> dict:
+    cell = {
+        "type": "object",
+        "properties": {
+            "value": {"type": "string"},
+            "status": {"type": "string", "enum": ["ok", "review"]},
+            "note": {"type": "string"},
+        },
+        "required": ["value", "status", "note"],
+    }
+    props = {"row_number": {"type": "integer"}}
+    props.update({f: cell for f in fields})
+    return {
+        "type": "object",
+        "properties": {"rows": {"type": "array", "items": {
+            "type": "object", "properties": props, "required": ["row_number", *fields]}}},
+        "required": ["rows"],
+    }
+
+
+def build_field_prompt(fields, half: str) -> str:
+    """Prompt template (with {image_path}) asking for exactly these fields."""
+    listing = "\n".join(f"- {f}: {FIELD_SPECS[f]['guide']}" for f in fields)
+    return f"""Read the image at this exact path: {{image_path}}
+
+This is a scanned page from a historical convict/prison register. {FIELD_HALF_HINTS[half]}
+
+It contains one row per prisoner. Most pages in this register are ruled for 21 entries, but a genuine page can legitimately have fewer (or, rarely, more) -- 21 is a common count, not a required one. Never force your count to hit 21. Each physical entry is delimited by the horizontal ruled lines; count rows by those lines, top to bottom. If your count differs from 21, re-scan once for a row you may have split or merged, then report the true count.
+
+IMPORTANT -- wrapped text is not a new row: when an entry's text continues on a second handwritten line squeezed into the same ruled row (or slightly overflowing into the row below's blank space), it belongs to the row it overflowed from -- join it into that row's value. Only start a new row when a new ruled line with its own new set of entries begins.
+
+For EVERY row on the page, in top-to-bottom order, give row_number (1, 2, 3, ... matching the physical order exactly) and these fields:
+{listing}
+
+Each field is an object with:
+- value: the entry exactly as written. Do not correct spelling, modernize wording, expand abbreviations, or paraphrase. Keep dates and ages as the written text.
+- status: "ok" unless you genuinely cannot read the entry; then "review".
+- note: only when status is "review" -- briefly say why. Otherwise "".
+
+Critical rules:
+- Ditto marks (", -"-, "do.", "same") are NORMAL and LEGIBLE -- resolve them to the value they repeat and mark "ok".
+- If a cell is genuinely blank in the register, value is "" with status "ok". If it is illegible, value is "" with status "review" and a note. Never guess or invent a value.
+- Keep each value on its own person's row -- do not shift values between rows.
+- Include every row, even ones partly cut off at the top or bottom edge.
+"""
+
+
+# Single-page convict cards ("LOUISIANA STATE PENITENTIARY" printed form, one
+# prisoner per scan; read_cards.py). Checked against a real card (Register
+# Number 21399). Each guide names the printed box and the boxes it is most
+# easily confused with. Sex is not printed on the card; it is judged from the
+# card and flagged when unclear. Birth year is never asked for: it is worked
+# out later from Age and the received year (card_workbook.py).
+CARD_FIELD_SPECS = {
+    "name": {
+        "heading": "Name",
+        "guide": "the prisoner's name on the \"Name\" line at the top right, under Register Number, exactly as "
+                 "written (e.g. \"James Lee Davis\"). Leave out the race abbreviation typed at the far right of "
+                 "that line (e.g. \"Col'd\") and the register number. If the \"Aliases\" box holds a name, add "
+                 "it after the name as \"alias ...\".",
+    },
+    "age": {
+        "heading": "Age",
+        "guide": "the \"Age\" box (top row, marked \"Yrs.\"), exactly as written (e.g. \"19\"). Do not "
+                 "calculate or estimate anything.",
+    },
+    "birthplace": {
+        "heading": "Birthplace",
+        "guide": "the prisoner's OWN birthplace: the box headed \"Nativity\" (second row, far left). Not "
+                 "\"Birthplace of Father\" or \"Birthplace of Mother\" beside it. Copy it exactly (e.g. "
+                 "\"Texas\", \"La.\").",
+    },
+    "race": {
+        "heading": "Race",
+        "guide": "the \"Race\" box (top row, far left), exactly as written (e.g. \"Negro\", \"White\"). Not "
+                 "\"Complexion\". If the Race box is blank, value is \"\" with status \"ok\" -- do not take it "
+                 "from the abbreviation after the name.",
+    },
+    "received_day": {
+        "heading": "Imprisonment Day",
+        "guide": "the DAY of the month from the \"Date Received\" box only (e.g. \"October 18th 1931\" -> "
+                 "\"18\"), as digits without \"th\"/\"st\". Never from \"Date of Conviction\" or any "
+                 "\"Expiration\" box.",
+    },
+    "received_month": {
+        "heading": "Imprisonment Month",
+        "guide": "the MONTH from the same \"Date Received\" box, as the full English month name (\"Oct.\" "
+                 "-> \"October\").",
+    },
+    "received_year": {
+        "heading": "Imprisonment Year",
+        "guide": "the YEAR from the same \"Date Received\" box, as four digits (e.g. \"1931\"). If only two "
+                 "digits are written, copy them as written and use status \"review\".",
+    },
+    "sex": {
+        "heading": "Sex",
+        "guide": "\"Male\" or \"Female\". This is NOT a printed box: judge it from the card -- the given "
+                 "name, and any word such as \"Female\", \"Fem.\", \"Woman\", or a women's section/camp "
+                 "note. Status \"ok\" only when the card makes it clear (e.g. an unambiguously male or "
+                 "female given name and nothing contrary); otherwise \"review\" with a short note.",
+    },
+    "parish": {
+        "heading": "Parish",
+        "guide": "the \"Parish\" box (beside \"Judge and Court\"), exactly as written (e.g. \"Sabine\").",
+    },
+    "home_address": {
+        "heading": "Home Address",
+        "guide": "the \"Home Address\" box, exactly as written (e.g. \"St. Augustine, Tex.\"). Not "
+                 "\"Address of Relative or Friend\" beside it.",
+    },
+    "crime": {
+        "heading": "Crime",
+        "guide": "the \"CRIME\" box, exactly as written (e.g. \"Burglary of Dwelling\"). Leave out "
+                 "repeat-offence counters such as \"(2nd)\" or \"(3)\".",
+    },
+    "sentence": {
+        "heading": "Sentence",
+        "guide": "the \"TERM\" box (the sentence length), exactly as written (e.g. \"2 YEARS\"). Not any "
+                 "\"Expiration\" date.",
+    },
+    "discharge_year": {
+        "heading": "Discharge Year",
+        "guide": "the four-digit year of the note recording the prisoner leaving the penitentiary, usually "
+                 "handwritten at the bottom right (e.g. \"Discharged October 18 1933 - C. H. Jones\" -> "
+                 "\"1933\"). Never take it from \"Expiration Full Time\", \"Expiration Single Commuted Time\" "
+                 "or \"Expiration of Term With All Commutation\" -- those are scheduled dates, not a "
+                 "discharge. If there is no such note, value is \"\" with status \"ok\". If the note is not a "
+                 "plain discharge (e.g. pardoned, paroled, died, escaped, transferred), give its year with "
+                 "status \"review\" and say which in the note.",
+    },
+    "occupation": {
+        "heading": "Occupation",
+        "guide": "the prisoner's occupation. On this form it is often typed WITHOUT a label at the bottom of "
+                 "the \"Description and Marks on Person\" box (e.g. \"Farmer\"), below the list of marks. "
+                 "Copy it exactly. Never use part of the marks description.",
+    },
+}
+
+
+def build_card_schema(fields) -> dict:
+    """build_field_schema(fields) plus a "page" verdict: is this scan the
+    front of a card at all? (Some scans are a card's blank back.)"""
+    schema = build_field_schema(fields)
+    schema["properties"]["page"] = {
+        "type": "object",
+        "properties": {"is_card_front": {"type": "boolean"}, "reason": {"type": "string"}},
+        "required": ["is_card_front", "reason"],
+    }
+    schema["required"] = ["page", "rows"]
+    return schema
+
+
+def build_card_prompt(fields) -> str:
+    """Prompt template (with {image_path}) for one card, asking for exactly
+    these fields. The reply uses build_card_schema(fields): a page verdict,
+    and one row when the scan is a card front."""
+    listing = "\n".join(f"- {f}: {CARD_FIELD_SPECS[f]['guide']}" for f in fields)
+    return f"""Read the image at this exact path: {{image_path}}
+
+These scans are single-page record cards from the Louisiana State Penitentiary. The FRONT of a card has the printed heading "LOUISIANA STATE PENITENTIARY", a Register Number and Name at the top right, and typed entries in printed boxes (Race, Age, Crime, Date Received, ...). The whole card is about ONE prisoner.
+
+FIRST decide whether this scan is the FRONT of a card, and fill in "page":
+- is_card_front: true only if the printed form is facing you, readable left to right, with typed entries in its boxes.
+- It is NOT a card front if it is the BACK of a card: a mostly blank sheet, perhaps with a few handwritten dates or words such as "Reported", where the front's printing shows through faintly, mirrored and unreadable. Anything else that isn't a card front (a blank sheet, a different form, a ruler or colour chart) is also not one.
+- reason: a few words saying what you see (e.g. "back of card: blank with handwritten 'Reported' dates", or "card front, Register Number 21399").
+If it is NOT a card front, return "rows" as an empty list [] and stop: transcribe nothing.
+
+If it IS a card front, return exactly ONE row, with row_number 1, holding these fields:
+{listing}
+
+Each field is an object with:
+- value: the entry as written. Do not correct spelling, modernize wording, expand abbreviations, or paraphrase -- except where a field above says how to write it (the received day, month and year; sex; discharge year).
+- status: "ok" unless you genuinely cannot read the entry, or a field above says to use "review"; then "review".
+- note: only when status is "review" -- briefly say why. Otherwise "".
+
+Critical rules:
+- Take each value from the box named for it. Boxes with similar headings (Date of Conviction / Date Received / Expiration..., Nativity / Birthplace of Father / Birthplace of Mother, Home Address / Address of Relative or Friend) are different fields.
+- If a box is genuinely blank, value is "" with status "ok". If it is illegible, value is "" with status "review" and a note. Never guess or invent a value.
+- Ignore the handwritten punishment and good-time lists, and pencilled filing numbers in the margins, except as a field above says.
+"""

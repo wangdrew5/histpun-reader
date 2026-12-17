@@ -19,6 +19,7 @@ from process_complexion import (  # noqa: E402
     verify_alignment,
 )
 from common import load_progress  # noqa: E402
+from field_tracker import load_tracker  # noqa: E402
 
 HEADERS = ["Name", "Race", "Crime", "Status Notes", "File Name"]
 
@@ -59,6 +60,13 @@ class ComplexionTestBase(unittest.TestCase):
             77: {"filename": "77.jpg", "status": "done", "excel_rows": [5, 7], "rows_written": 3},
         }
         self.progress = {}
+        # Real (tiny) image files: the field cache identifies images by content.
+        self.images = Path(self.tmp.name) / "images_complexion"
+        self.images.mkdir()
+        for n in ("74.jpg", "76.jpg"):
+            (self.images / n).write_bytes(n.encode())
+        self.tracker_path = Path(self.tmp.name) / "field_cache.json"
+        self.tracker = load_tracker(self.tracker_path)
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -66,9 +74,9 @@ class ComplexionTestBase(unittest.TestCase):
     def run_images(self, extractor, names=("74.jpg",), sheet=None):
         out = io.StringIO()
         with redirect_stdout(out):
-            summary = process_images([Path(n) for n in names], sheet or self.sheet, self.book,
+            summary = process_images([self.images / n for n in names], sheet or self.sheet, self.book,
                                      self.sheet.header_map, self.crime, self.progress,
-                                     self.progress_path, extractor)
+                                     self.progress_path, extractor, self.tracker, self.tracker_path)
         self.output = out.getvalue()
         return summary
 
@@ -239,6 +247,7 @@ class RecoveryTest(ComplexionTestBase):
 
         self.sheet.writes_before_crash = None
         self.progress = load_progress(self.progress_path)
+        self.tracker = load_tracker(self.tracker_path)  # a fresh run starts from the files
         ext2 = FakeExtractor(reading("x", "x", "x"))
         self.run_images(ext2)
         self.assertEqual(ext2.calls, [])

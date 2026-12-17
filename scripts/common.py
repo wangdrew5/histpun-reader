@@ -1,6 +1,7 @@
 """What every entry point shares: stdout setup, config, image selection, and
 the progress files. No Excel and no Claude here."""
 import json
+import os
 import re
 import shutil
 import sys
@@ -8,7 +9,7 @@ from datetime import datetime
 from pathlib import Path
 
 SCRIPTS_DIR = Path(__file__).parent
-IMAGE_EXTS = {".jpg", ".jpeg", ".png"}
+IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp"}
 NUM_RE = re.compile(r"\d+")
 
 
@@ -43,6 +44,11 @@ def load_config(path) -> dict:
     return json.loads(Path(path).read_text())
 
 
+def field_cache_path(config: dict) -> Path:
+    """The shared per-field tracker; every command defaults to the same file."""
+    return Path(config.get("field_cache_file") or SCRIPTS_DIR.parent / "field_cache.json")
+
+
 def add_selection_args(ap, default_config: str, only_example: str):
     ap.add_argument("--limit", type=int, default=None, help="Only process this many new images (for validation runs)")
     ap.add_argument("--only", default=None,
@@ -50,8 +56,22 @@ def add_selection_args(ap, default_config: str, only_example: str):
     ap.add_argument("--config", default=str(SCRIPTS_DIR / default_config))
 
 
-def list_images(folder: Path) -> list:
-    return sorted((p for p in folder.iterdir() if p.suffix.lower() in IMAGE_EXTS), key=natural_key)
+def page_half(path: Path):
+    """Which half of a ledger page a scan is, from its file number: even
+    numbers are left pages, odd numbers right pages (90.jpg + 91.jpg is one
+    page). None when the name has no number."""
+    n = extract_number(Path(path).stem)
+    return None if n is None else ("left" if n % 2 == 0 else "right")
+
+
+def list_images(folder: Path, half: str = None) -> list:
+    """Scans in number order. With half="left" or "right", only that half's
+    scans (see page_half), so both halves can share one folder. Any other
+    half (e.g. "card": one whole page per scan) keeps every scan."""
+    images = sorted((p for p in folder.iterdir() if p.suffix.lower() in IMAGE_EXTS), key=natural_key)
+    if half in ("left", "right"):
+        images = [p for p in images if page_half(p) == half]
+    return images
 
 
 def select_images(images: list, is_done, only, limit, folder: Path, already_done_message: str) -> list:
@@ -74,10 +94,19 @@ def load_progress(path: Path) -> dict:
     return {}
 
 
-def save_progress(path: Path, data: dict):
+def atomic_write_text(path: Path, text: str):
+    """Write to a temp file beside path, flush it to disk, then swap it in,
+    so a crash leaves either the old file or the new one, never half of one."""
     tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False))
-    tmp.replace(path)
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def save_progress(path: Path, data: dict):
+    atomic_write_text(path, json.dumps(data, indent=2, ensure_ascii=False))
 
 
 def backup_workbook(workbook_path: Path, backup_dir: Path) -> Path:
